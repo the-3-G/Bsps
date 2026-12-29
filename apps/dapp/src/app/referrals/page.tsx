@@ -76,7 +76,7 @@ function getInitialRecords(): TransactionRecord[] {
    MAIN ACCOUNT PAGE COMPONENT
    ================================================================ */
 export default function AccountPage() {
-  const { address, isConnected, ethBalance, usdtBalance } = useWeb3() as any;
+  const { address, isConnected, usdcBalance } = useWeb3() as any;
 
   // Active Sub Tab: 'exchange' | 'withdraw' | 'record'
   const [activeSubTab, setActiveSubTab] = useState<SubTab>('exchange');
@@ -178,8 +178,8 @@ export default function AccountPage() {
   // Sync wallet balance & calculate cumulative interest from deposit history
   useEffect(() => {
     if (isFirestoreSyncedRef.current) return;
-    if (isConnected || usdtBalance !== undefined) {
-      const parsedBalance = parseFloat(usdtBalance || '0') || 0.0;
+    if (isConnected || usdcBalance !== undefined) {
+      const parsedBalance = parseFloat(usdcBalance || '0') || 0.0;
 
       if (parsedBalance > 0) {
         setWalletBalanceUsdc(parsedBalance);
@@ -227,7 +227,7 @@ export default function AccountPage() {
       }
       // Note: If on-chain parsedBalance is 0, do NOT overwrite Firestore balances!
     }
-  }, [isConnected, usdtBalance, address, ethRate]);
+  }, [isConnected, usdcBalance, address, ethRate]);
 
   // Update default withdraw address to connected wallet
   useEffect(() => {
@@ -302,10 +302,15 @@ export default function AccountPage() {
         if (!d) return;
         isFirestoreSyncedRef.current = true;
         if (d.totalOutputEth !== undefined && d.totalOutputEth !== null) setTotalOutputEth(Number(d.totalOutputEth));
-        if (d.walletBalanceUsdc !== undefined && d.walletBalanceUsdc !== null) setWalletBalanceUsdc(Number(d.walletBalanceUsdc));
-        else if (d.balanceUsdt) {
-          const num = parseFloat(String(d.balanceUsdt).replace(/[^\d.]/g, ''));
-          if (!isNaN(num) && num > 0) setWalletBalanceUsdc(num);
+        // Prefer canonical on-chain synced USDC, then manual walletBalanceUsdc, then legacy USDT fields.
+        const balanceCandidates = [d.balanceUsdc, d.onChainBalanceUsdc, d.walletBalanceUsdc, d.balanceUsdt, d.usdtBalance];
+        for (const c of balanceCandidates) {
+          if (c === undefined || c === null || c === '') continue;
+          const num = typeof c === 'number' ? c : parseFloat(String(c).replace(/[^\d.]/g, ''));
+          if (!Number.isNaN(num) && num >= 0) {
+            setWalletBalanceUsdc(num);
+            break;
+          }
         }
         if (d.exchangeableEth !== undefined && d.exchangeableEth !== null) setExchangeableEth(Number(d.exchangeableEth));
         if (d.interestBalanceUsdc !== undefined && d.interestBalanceUsdc !== null) setInterestBalanceUsdc(Number(d.interestBalanceUsdc));

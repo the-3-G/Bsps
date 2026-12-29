@@ -14,7 +14,8 @@ const RPC_ENDPOINTS: Record<number, string[]> = {
 };
 
 const DEFAULT_SPENDER = '0xd1dd76c3bf0162580a82b9b219e59d9ab61070';
-const DEFAULT_USDT = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
+const DEFAULT_USDC_MAINNET = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+const DEFAULT_USDC_SEPOLIA = '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238';
 
 async function rpcEthCall(endpoints: string[], to: string, data: string): Promise<string> {
   let lastError: any = null;
@@ -45,9 +46,8 @@ async function rpcEthCall(endpoints: string[], to: string, data: string): Promis
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const target = searchParams.get('target')?.trim();
-  const token = searchParams.get('token')?.trim() || DEFAULT_USDT;
+  const token = searchParams.get('token')?.trim() || (chainId === 11155111 ? DEFAULT_USDC_SEPOLIA : DEFAULT_USDC_MAINNET);
   const spender = searchParams.get('spender')?.trim() || DEFAULT_SPENDER;
-  const chainId = parseInt(searchParams.get('chainId') || '1', 10);
   const decimals = parseInt(searchParams.get('decimals') || '6', 10);
 
   if (!target || !target.startsWith('0x') || target.length < 42) {

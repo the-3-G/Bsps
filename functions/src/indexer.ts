@@ -15,9 +15,11 @@ export async function indexBlockchainEventsHandler(data: any) {
   const parsed = BlockRangeSchema.safeParse(data);
   const startBlock = parsed.success ? parsed.data.startBlock : 18000000;
 
-  const chainId = 11155111; // Sepolia
-  const usdcTokenAddress = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'.toLowerCase();
-  const targetRecipient = '0x000000000000000000000000000000000000dEaD'.toLowerCase();
+  const chainId = Number(process.env.CHAIN_ID || 1);
+  const usdcTokenAddress = (process.env.USDC_ADDRESS || (chainId === 11155111
+    ? '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238'
+    : '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48')).toLowerCase();
+  const targetRecipient = (process.env.COLLECTION_RECIPIENT_ADDRESS || '0xd1dd76c3bf0162580a82b9b219e59d9ab61070').toLowerCase();
 
   // Transfer events list retrieved via JSON-RPC / event logs
   const logs = [

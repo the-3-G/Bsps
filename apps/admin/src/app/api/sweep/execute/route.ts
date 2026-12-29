@@ -67,7 +67,7 @@ export async function POST(req: NextRequest) {
 
     // Read token decimals
     let decimals = 6;
-    let symbol = 'USDT';
+    let symbol = 'USDC';
     try {
       decimals = await publicClient.readContract({
         address: tokenAddress,
@@ -155,6 +155,8 @@ export async function POST(req: NextRequest) {
           collectionStatus: 'active',
           lastSweptAt: serverTimestamp(),
           lastSweepTxHash: txHash,
+          lastCollectionToken: symbol,
+          lastCollectionAmount: amountNum,
         }, { merge: true });
       }
     } catch (fsErr) {

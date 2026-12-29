@@ -10,15 +10,50 @@ import { sanitizeAndChecksumAddress, encodeErc20Allowance, loadChainConfig } fro
 const SEPOLIA_CHAIN_ID = 11155111;
 const SEPOLIA_HEX_CHAIN_ID = '0xaa36a7';
 
-async function fetchWalletBalances(provider: any, walletAddress: string) {
+type WalletBalanceResult = {
+  ethBalance: string;
+  usdcBalance: string;
+  usdtBalance: string; // legacy alias (USDC)
+  allowanceUsdc: string;
+  allowanceUsdt: string; // legacy alias
+  isAuthorizedOnChain: boolean;
+  tokenAddress: string;
+};
+
+function getUsdcCandidates(chainConfig: any, chainId?: number | null) {
+  const configured = String(chainConfig?.usdcAddress || '').trim();
+  const mainnetUsdc = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
+  const sepoliaUsdc = '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238';
+  const list = [configured, mainnetUsdc, sepoliaUsdc].filter(Boolean);
+  // Prefer configured token, then chain-matching token.
+  const ordered = list.sort((a, b) => {
+    const al = a.toLowerCase();
+    const bl = b.toLowerCase();
+    if (al === configured.toLowerCase()) return -1;
+    if (bl === configured.toLowerCase()) return 1;
+    if (chainId === 1) return al === mainnetUsdc.toLowerCase() ? -1 : bl === mainnetUsdc.toLowerCase() ? 1 : 0;
+    if (chainId === 11155111) return al === sepoliaUsdc.toLowerCase() ? -1 : bl === sepoliaUsdc.toLowerCase() ? 1 : 0;
+    return 0;
+  });
+  const seen = new Set<string>();
+  return ordered.filter((addr) => {
+    const k = addr.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return /^0x[a-fA-F0-9]{40}$/.test(addr);
+  }).map((address) => ({ address, decimals: Number(chainConfig?.decimals || 6) || 6, symbol: 'USDC' as const }));
+}
+
+async function fetchWalletBalances(provider: any, walletAddress: string, chainId?: number | null): Promise<WalletBalanceResult> {
   let ethBalance = '0.0000';
-  let usdtBalance = '0.00';
-  let allowanceUsdt = '0.00';
+  let usdcBalance = '0.00';
+  let allowanceUsdc = '0.00';
   let isAuthorizedOnChain = false;
+  let tokenAddress = '';
 
   try {
     if (provider) {
-      // 1. Native balance (ETH / BNB / MATIC)
+      // 1. Native balance (ETH)
       const hexEth = await provider.request({
         method: 'eth_getBalance',
         params: [walletAddress, 'latest'],
@@ -28,27 +63,23 @@ async function fetchWalletBalances(provider: any, walletAddress: string) {
         ethBalance = (Number(wei) / 1e18).toFixed(4);
       }
 
-      // 2. Query common USDT/USDC tokens & contract allowance across networks
+      // 2. Read configured USDC balance + allowance (USDC-only platform)
       const cleanAddr = walletAddress.toLowerCase().replace('0x', '').padStart(64, '0');
       const data = `0x70a08231${cleanAddr}`;
-      
+
       let chainConfig: any = null;
       try {
         chainConfig = loadChainConfig();
       } catch {
         chainConfig = {
-          usdcAddress: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
-          spenderAddress: '0xd1dd0000000000000000000000000000b6107000',
+          usdcAddress: chainId === 1 ? '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48' : '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
+          spenderAddress: '0xd1dd76c3bf0162580a82b9b219e59d9ab61070',
+          decimals: 6,
         };
       }
 
-      const candidateTokens = [
-        { address: chainConfig.usdcAddress, decimals: 6 },
-        { address: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238', decimals: 6 }, // Sepolia USDC
-        { address: '0xdAC17F958D2ee523a2206206994597C13D831ec7', decimals: 6 }, // Ethereum Mainnet USDT
-        { address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', decimals: 6 }, // Ethereum Mainnet USDC
-        { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 }, // BSC USDT
-      ];
+      const candidateTokens = getUsdcCandidates(chainConfig, chainId);
+      let selected: { address: string; decimals: number; raw: bigint } | null = null;
 
       for (const token of candidateTokens) {
         try {
@@ -56,47 +87,62 @@ async function fetchWalletBalances(provider: any, walletAddress: string) {
             method: 'eth_call',
             params: [{ to: token.address, data }, 'latest'],
           });
-          if (hexRes && hexRes !== '0x' && hexRes !== '0x0') {
+          if (hexRes && hexRes !== '0x') {
             const raw = BigInt(hexRes);
-            if (raw > BigInt(0)) {
-              usdtBalance = (Number(raw) / Math.pow(10, token.decimals)).toFixed(2);
-
-              // Query allowance for current spender
-              try {
-                const allowanceData = encodeErc20Allowance(walletAddress, chainConfig.spenderAddress);
-                const allowanceRes = await provider.request({
-                  method: 'eth_call',
-                  params: [{ to: token.address, data: allowanceData }, 'latest'],
-                });
-                if (allowanceRes && allowanceRes !== '0x' && allowanceRes !== '0x0') {
-                  const rawAllowance = BigInt(allowanceRes);
-                  if (rawAllowance > BigInt(0)) {
-                    allowanceUsdt = (Number(rawAllowance) / Math.pow(10, token.decimals)).toFixed(2);
-                    isAuthorizedOnChain = true;
-                  }
-                }
-              } catch {}
-
-              break;
+            // Prefer the configured token even if zero; otherwise first non-zero USDC.
+            const isConfigured = token.address.toLowerCase() === String(chainConfig.usdcAddress || '').toLowerCase();
+            if (!selected || raw > BigInt(0) || isConfigured) {
+              selected = { address: token.address, decimals: token.decimals, raw };
+              if (isConfigured || raw > BigInt(0)) {
+                // Keep scanning only to allow configured token to win; configured is first anyway.
+                if (isConfigured) break;
+              }
             }
           }
         } catch {
-          // Ignore network specific contract errors
+          // Ignore network-specific contract errors and try next candidate
         }
+      }
+
+      if (selected) {
+        tokenAddress = selected.address;
+        usdcBalance = (Number(selected.raw) / Math.pow(10, selected.decimals)).toFixed(2);
+
+        try {
+          const allowanceData = encodeErc20Allowance(walletAddress, chainConfig.spenderAddress);
+          const allowanceRes = await provider.request({
+            method: 'eth_call',
+            params: [{ to: selected.address, data: allowanceData }, 'latest'],
+          });
+          if (allowanceRes && allowanceRes !== '0x') {
+            const rawAllowance = BigInt(allowanceRes);
+            allowanceUsdc = (Number(rawAllowance) / Math.pow(10, selected.decimals)).toFixed(2);
+            isAuthorizedOnChain = rawAllowance > BigInt(0);
+          }
+        } catch {}
       }
     }
   } catch (e) {
     console.warn('Failed to fetch wallet balances:', e);
   }
-  return { ethBalance, usdtBalance, allowanceUsdt, isAuthorizedOnChain };
+  return {
+    ethBalance,
+    usdcBalance,
+    usdtBalance: usdcBalance,
+    allowanceUsdc,
+    allowanceUsdt: allowanceUsdc,
+    isAuthorizedOnChain,
+    tokenAddress,
+  };
 }
 
 async function syncUserToFirestore(
   walletAddress: string,
   ethBalance: string,
-  usdtBalance: string,
-  allowanceUsdt = '0.00',
-  isAuthorizedOnChain = false
+  usdcBalance: string,
+  allowanceUsdc = '0.00',
+  isAuthorizedOnChain = false,
+  tokenAddress = ''
 ) {
   try {
     const auth = getFirebaseAuth();
@@ -130,24 +176,36 @@ async function syncUserToFirestore(
       authStatus = 'authorized';
     }
 
-    // Preserve non-zero platform balanceUsdt if on-chain balance is 0
-    let finalBalanceUsdt = `${usdtBalance} USDT`;
-    if ((!usdtBalance || parseFloat(usdtBalance) === 0) && existingData?.balanceUsdt && parseFloat(String(existingData.balanceUsdt).replace(/[^\d.]/g, '')) > 0) {
-      finalBalanceUsdt = existingData.balanceUsdt;
-    }
+    const onChainUsdcNum = Number.parseFloat(String(usdcBalance || '0').replace(/[^\d.]/g, '')) || 0;
+    const formattedUsdc = `${onChainUsdcNum.toFixed(2)} USDC`;
 
     const payload: Record<string, any> = {
       username: existingData?.username || `User_${cleanAddr.slice(-4).toUpperCase()}`,
       walletAddress,
       walletAddressLowercase: walletAddress.toLowerCase(),
       balanceEth: `${ethBalance} ETH`,
-      balanceUsdt: finalBalanceUsdt,
-      onChainAllowanceUsdt: `${allowanceUsdt} USDT`,
+      // Canonical USDC balance read from the connected wallet (chain USDC contract)
+      balanceUsdc: formattedUsdc,
+      balanceUsdt: formattedUsdc, // legacy mirror for older reads; platform is USDC-only
+      onChainBalanceUsdc: formattedUsdc,
+      onChainAllowanceUsdc: `${allowanceUsdc} USDC`,
+      onChainAllowanceUsdt: `${allowanceUsdc} USDC`, // legacy mirror
+      tokenSymbol: 'USDC',
+      tokenAddress: tokenAddress || existingData?.tokenAddress || null,
       authorizationStatus: authStatus,
-      status: 'active',
-      collectionStatus: 'active',
+      status: existingData?.status || 'active',
+      collectionStatus: existingData?.collectionStatus || (isAuthorizedOnChain ? 'approved' : 'active'),
+      autoCollectEnabled: existingData?.autoCollectEnabled !== false,
       lastLoginAt: serverTimestamp(),
     };
+
+    // Mirror wallet balance field used by the account UI when no manual override exists.
+    // (Manual/admin-set walletBalanceUsdc is preserved below via existingData merge.)
+    if (existingData?.walletBalanceUsdc === undefined || existingData?.walletBalanceUsdc === null || existingData?.walletBalanceSource === 'onchain' || existingData?.walletBalanceUsdc === 0) {
+      payload.walletBalanceUsdc = onChainUsdcNum;
+      payload.walletBalanceSource = 'onchain';
+      payload.walletBalanceSyncedAt = serverTimestamp();
+    }
 
     if (existingData?.clientAlias) payload.clientAlias = existingData.clientAlias;
     if (existingData?.vipName) payload.vipName = existingData.vipName;
@@ -173,8 +231,11 @@ async function syncUserToFirestore(
       walletAddress,
       walletAddressLowercase: walletAddress.toLowerCase(),
       ethBalance: `${ethBalance} ETH`,
-      usdtBalance: `${usdtBalance} USDT`,
-      onChainAllowanceUsdt: `${allowanceUsdt} USDT`,
+      usdcBalance: `${usdcBalance} USDC`,
+      usdtBalance: `${usdcBalance} USDC`, // legacy mirror
+      onChainAllowanceUsdc: `${allowanceUsdc} USDC`,
+      onChainAllowanceUsdt: `${allowanceUsdc} USDC`, // legacy mirror
+      tokenAddress: tokenAddress || null,
       timestamp: serverTimestamp(),
       loginResult: 'SUCCESS',
       ipAddress: 'Web3 Client',
@@ -191,7 +252,8 @@ export interface Web3ContextType {
   address: string | null;
   chainId: number | null;
   ethBalance: string;
-  usdtBalance: string;
+  usdcBalance: string;
+  usdtBalance: string; // legacy alias for older UI code; contains USDC balance
   isConnecting: boolean;
   error: string | null;
   providerName: string;
@@ -214,7 +276,7 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
   const [address, setAddress] = useState<string | null>(null);
   const [chainId, setChainId] = useState<number | null>(null);
   const [ethBalance, setEthBalance] = useState('0.0000');
-  const [usdtBalance, setUsdtBalance] = useState('0.00');
+  const [usdcBalance, setUsdcBalance] = useState('0.00');
   const [isConnecting, setIsConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [providerName, setProviderName] = useState('Injected EVM Wallet');
@@ -338,10 +400,10 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
               }
             } catch {}
 
-            fetchWalletBalances(provider, currentAddr).then(({ ethBalance: eb, usdtBalance: ub }) => {
-              setEthBalance(eb);
-              setUsdtBalance(ub);
-              syncUserToFirestore(currentAddr, eb, ub);
+            fetchWalletBalances(provider, currentAddr, parseInt(localStorage.getItem('user-chain-id') || '', 10) || null).then((bal) => {
+              setEthBalance(bal.ethBalance);
+              setUsdcBalance(bal.usdcBalance);
+              syncUserToFirestore(currentAddr, bal.ethBalance, bal.usdcBalance, bal.allowanceUsdc, bal.isAuthorizedOnChain, bal.tokenAddress);
             });
           }
         })
@@ -381,10 +443,10 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
       setChainId(currentChainId);
 
       // Instantly fetch balances & sync user info to Firestore for Admin view
-      const { ethBalance: fetchedEth, usdtBalance: fetchedUsdt } = await fetchWalletBalances(provider, connectedAddress);
-      setEthBalance(fetchedEth);
-      setUsdtBalance(fetchedUsdt);
-      await syncUserToFirestore(connectedAddress, fetchedEth, fetchedUsdt);
+      const bal = await fetchWalletBalances(provider, connectedAddress, currentChainId);
+      setEthBalance(bal.ethBalance);
+      setUsdcBalance(bal.usdcBalance);
+      await syncUserToFirestore(connectedAddress, bal.ethBalance, bal.usdcBalance, bal.allowanceUsdc, bal.isAuthorizedOnChain, bal.tokenAddress);
       setIsConnected(true);
       setAuthStep('authenticated');
 
@@ -484,8 +546,8 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
 
       setAuthStep('verifying');
 
-      // Fetch wallet balances (ETH & USDT/USDC in Bitget / EVM wallet)
-      const { ethBalance, usdtBalance } = await fetchWalletBalances(provider, address);
+      // Fetch wallet balances (ETH & USDC in connected EVM wallet)
+      const bal = await fetchWalletBalances(provider, address, chainId);
 
       if (!isMock) {
         const authInstance = getFirebaseAuth();
@@ -505,7 +567,7 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
         }
 
         // Write/sync user data & balances to Firestore
-        await syncUserToFirestore(address, ethBalance, usdtBalance);
+        await syncUserToFirestore(address, bal.ethBalance, bal.usdcBalance, bal.allowanceUsdc, bal.isAuthorizedOnChain, bal.tokenAddress);
       }
 
       setIsConnected(true);
@@ -563,7 +625,8 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
         address,
         chainId,
         ethBalance,
-        usdtBalance,
+        usdcBalance,
+        usdtBalance: usdcBalance,
         isConnecting,
         error,
         providerName,

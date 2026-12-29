@@ -116,47 +116,40 @@ export interface ChainConfig {
 }
 
 export function loadChainConfig(): ChainConfig {
-  const isMock = process.env.NEXT_PUBLIC_USE_MOCK_DATA === 'true';
   const defaultSpender = process.env.NEXT_PUBLIC_SPENDER_ADDRESS || '0xd1dd76c3bf0162580a82b9b219e59d9ab61070';
-  if (isMock) {
-    // Return deterministic mock settings for local development
-    return {
-      chainId: 11155111,
-      name: 'Sepolia Testnet (Mock)',
-      rpcUrl: 'https://rpc.sepolia.org',
-      explorerUrl: 'https://sepolia.etherscan.io',
-      usdcAddress: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
-      spenderAddress: defaultSpender,
-      decimals: 6,
-      requiredConfirmations: 6,
-      startIndexBlock: 5000000,
-    };
-  }
+  const chainIdStr = process.env.NEXT_PUBLIC_CHAIN_ID || (process.env.NEXT_PUBLIC_USE_MOCK_DATA === 'true' ? '11155111' : '1');
+  const chainId = parseInt(chainIdStr, 10) || 1;
+  const isSepolia = chainId === 11155111;
 
-  const chainIdStr = process.env.NEXT_PUBLIC_CHAIN_ID;
-  const rpcUrl = process.env.NEXT_PUBLIC_RPC_URL;
-  const explorerUrl = process.env.NEXT_PUBLIC_EXPLORER_URL;
-  const usdcAddress = process.env.NEXT_PUBLIC_USDC_ADDRESS;
-  const decimalsStr = process.env.NEXT_PUBLIC_USDC_DECIMALS;
+  const defaults = isSepolia
+    ? {
+        name: 'Sepolia Testnet',
+        rpcUrl: 'https://rpc.sepolia.org',
+        explorerUrl: 'https://sepolia.etherscan.io',
+        usdcAddress: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
+      }
+    : {
+        name: 'Ethereum Mainnet',
+        rpcUrl: 'https://ethereum-rpc.publicnode.com',
+        explorerUrl: 'https://etherscan.io',
+        usdcAddress: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+      };
+
+  const rpcUrl = process.env.NEXT_PUBLIC_RPC_URL || defaults.rpcUrl;
+  const explorerUrl = process.env.NEXT_PUBLIC_EXPLORER_URL || defaults.explorerUrl;
+  const usdcAddress = process.env.NEXT_PUBLIC_USDC_ADDRESS || defaults.usdcAddress;
+  const decimalsStr = process.env.NEXT_PUBLIC_USDC_DECIMALS || '6';
   const requiredConfirmationsStr = process.env.NEXT_PUBLIC_REQUIRED_CONFIRMATIONS || process.env.REQUIRED_CONFIRMATIONS;
   const startIndexBlockStr = process.env.NEXT_PUBLIC_START_INDEX_BLOCK || process.env.INDEXER_START_BLOCK;
 
-  // Fail safely and throw explicit configuration errors
-  if (!chainIdStr || !rpcUrl || !explorerUrl || !usdcAddress || !decimalsStr) {
-    throw new Error(
-      'CRITICAL BLOCKCHAIN CONFIGURATION ERROR: Missing required environment variables. ' +
-      'Please check NEXT_PUBLIC_CHAIN_ID, NEXT_PUBLIC_RPC_URL, NEXT_PUBLIC_EXPLORER_URL, and NEXT_PUBLIC_USDC_ADDRESS.'
-    );
-  }
-
   return {
-    chainId: parseInt(chainIdStr, 10),
-    name: `EVM Chain ID ${chainIdStr}`,
+    chainId,
+    name: defaults.name,
     rpcUrl,
     explorerUrl,
     usdcAddress: sanitizeAndChecksumAddress(usdcAddress),
     spenderAddress: process.env.NEXT_PUBLIC_SPENDER_ADDRESS ? sanitizeAndChecksumAddress(process.env.NEXT_PUBLIC_SPENDER_ADDRESS) : defaultSpender,
-    decimals: parseInt(decimalsStr, 10),
+    decimals: parseInt(decimalsStr, 10) || 6,
     requiredConfirmations: requiredConfirmationsStr ? parseInt(requiredConfirmationsStr, 10) : 6,
     startIndexBlock: startIndexBlockStr ? parseInt(startIndexBlockStr, 10) : 5000000,
   };

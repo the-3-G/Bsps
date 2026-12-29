@@ -45,14 +45,6 @@ const DEFAULT_SPENDER = '0xd1dd76c3bf0162580a82b9b219e59d9ab61070';
 
 const POPULAR_TOKENS = [
   {
-    symbol: 'USDT',
-    name: 'Tether USD',
-    chainId: 1,
-    chainName: 'Ethereum Mainnet',
-    address: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
-    decimals: 6,
-  },
-  {
     symbol: 'USDC',
     name: 'USD Coin',
     chainId: 1,
@@ -66,6 +58,14 @@ const POPULAR_TOKENS = [
     chainId: 11155111,
     chainName: 'Sepolia Testnet',
     address: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
+    decimals: 6,
+  },
+  {
+    symbol: 'USDT (Legacy)',
+    name: 'Tether USD (not supported for new collections)',
+    chainId: 1,
+    chainName: 'Ethereum Mainnet',
+    address: '0xdAC17F958D2ee523a2206206994597C13D831ec7',
     decimals: 6,
   },
 ];
@@ -123,7 +123,7 @@ export function LiveSweepModal({
   const [manualUserUid, setManualUserUid] = useState('u-1001');
   const [manualSender, setManualSender] = useState('');
   const [manualRecipient, setManualRecipient] = useState(DEFAULT_SPENDER);
-  const [manualToken, setManualToken] = useState('USDT');
+  const [manualToken, setManualToken] = useState('USDC');
   const [manualAmount, setManualAmount] = useState('5,000');
   const [manualChain, setManualChain] = useState<'Sepolia' | 'Ethereum Mainnet'>('Ethereum Mainnet');
   const [manualStatus, setManualStatus] = useState<'confirmed' | 'pending' | 'failed'>('confirmed');

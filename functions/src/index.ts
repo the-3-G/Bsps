@@ -1,7 +1,9 @@
 import * as functions from 'firebase-functions';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
+import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as admin from 'firebase-admin';
-import { getAddress, verifyMessage } from 'viem';
+import { getAddress, verifyMessage, createWalletClient, createPublicClient, http, parseAbi, defineChain } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 import { createHash, randomBytes } from 'crypto';
 import {
   CreateWalletChallengeSchema,
@@ -111,10 +113,14 @@ export const createWalletChallenge = onCall(
 
     const { walletAddress, chainId } = parseResult.data;
 
-    // Network check
-    if (chainId !== 11155111) {
+    // Network check (configurable for production)
+    const allowedChainIds = (process.env.ALLOWED_WALLET_CHAIN_IDS || process.env.CHAIN_ID || process.env.NEXT_PUBLIC_CHAIN_ID || '1,11155111')
+      .split(',')
+      .map((v) => Number(v.trim()))
+      .filter((v) => Number.isFinite(v) && v > 0);
+    if (!allowedChainIds.includes(chainId)) {
       await writeLoginEvent('UNSUPPORTED_CHAIN', false, walletAddress, 'CHAIN_NOT_SUPPORTED', rawIp, rawUserAgent);
-      throw new HttpsError('invalid-argument', 'Unsupported network. Only Sepolia testnet (Chain ID 11155111) is supported.');
+      throw new HttpsError('invalid-argument', `Unsupported network. Allowed chain IDs: ${allowedChainIds.join(', ')}`);
     }
 
     // Address EIP-55 Checksumming
@@ -246,9 +252,13 @@ export const verifyWalletSignature = onCall(
     const checksummedAddress = getAddress(walletAddress);
 
     // Verify network, domain, uri bounds
-    if (chainId !== 11155111) {
+    const allowedChainIds = (process.env.ALLOWED_WALLET_CHAIN_IDS || process.env.CHAIN_ID || process.env.NEXT_PUBLIC_CHAIN_ID || '1,11155111')
+      .split(',')
+      .map((v) => Number(v.trim()))
+      .filter((v) => Number.isFinite(v) && v > 0);
+    if (!allowedChainIds.includes(chainId)) {
       await writeLoginEvent('UNSUPPORTED_CHAIN', false, checksummedAddress, 'CHAIN_NOT_SUPPORTED', rawIp, rawUserAgent);
-      throw new HttpsError('invalid-argument', 'Challenge target chain ID mismatch.');
+      throw new HttpsError('invalid-argument', `Challenge target chain ID mismatch. Allowed: ${allowedChainIds.join(', ')}`);
     }
 
     const expectedDomain = process.env.WALLET_AUTH_DOMAIN || 'bspc.io';
@@ -336,9 +346,11 @@ export const verifyWalletSignature = onCall(
           status: 'active',
           authorizationStatus: 'unauthorized',
           collectionStatus: 'not_collected',
-          balanceUsdt: '0.00',
+          balanceUsdc: '0.00 USDC',
+          balanceUsdt: '0.00 USDC', // legacy mirror; platform is USDC-only
           balanceEth: '0.00',
           onChainVerifiedUsdc: '0.00',
+          autoCollectEnabled: true,
           createdAt: admin.firestore.Timestamp.now(),
           lastLoginAt: admin.firestore.Timestamp.now(),
         });
@@ -453,6 +465,510 @@ export const indexBlockchainEvents = functions.https.onCall(async (data, context
   verifyRole(context, ['super_admin', 'operations_admin']);
   return indexBlockchainEventsHandler(data);
 });
+
+// ------------------------------------------------------------------
+// USDC Interest Accrual (every 4 hours = 6 times/day)
+// - Reads each user's USDC wallet balance (synced from on-chain wallet read)
+// - Accrues interest into interestBalanceUsdc (withdrawable USDC interest)
+// - Idempotent per 4-hour UTC slot (deterministic record ID)
+// ------------------------------------------------------------------
+
+function getFlexibleDailyRateUsdc(balanceUsdc: number): number {
+  if (balanceUsdc >= 5000000) return 0.027;
+  if (balanceUsdc >= 3000000) return 0.0198;
+  if (balanceUsdc >= 1000000) return 0.017;
+  if (balanceUsdc >= 500000) return 0.015;
+  if (balanceUsdc >= 300000) return 0.013;
+  if (balanceUsdc >= 100000) return 0.011;
+  if (balanceUsdc >= 10000) return 0.009;
+  if (balanceUsdc >= 1) return 0.007;
+  return 0;
+}
+
+function parseUsdcAmount(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const n = Number.parseFloat(value.replace(/[^0-9.\-]/g, ''));
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+function getFourHourSlot(date = new Date()) {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  const hour = date.getUTCHours();
+  const slotIndex = Math.floor(hour / 4); // 0..5
+  const slotKey = `${y}-${m}-${d}-S${slotIndex}`;
+  const slotStartUtc = new Date(Date.UTC(y, date.getUTCMonth(), date.getUTCDate(), slotIndex * 4, 0, 0, 0));
+  const nextSlotStartUtc = new Date(slotStartUtc.getTime() + 4 * 60 * 60 * 1000);
+  return { slotKey, slotIndex, slotStartUtc, nextSlotStartUtc, dayKey: `${y}-${m}-${d}` };
+}
+
+export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string) {
+  const now = new Date();
+  const slot = getFourHourSlot(now);
+  const slotKey = requestedSlotKey || slot.slotKey;
+  const slotIndex = slot.slotIndex;
+  const dayKey = slot.dayKey;
+
+  const usersSnap = await db.collection('users').get();
+  let processed = 0;
+  let credited = 0;
+  let skipped = 0;
+  let errors = 0;
+
+  for (const userDoc of usersSnap.docs) {
+    processed += 1;
+    try {
+      const data = userDoc.data() || {};
+      const status = String(data.status || 'active').toLowerCase();
+      if (status === 'disabled' || status === 'suspended' || status === 'blocked') {
+        skipped += 1;
+        continue;
+      }
+
+      // Principal basis: prefer on-chain synced numeric walletBalanceUsdc / balanceUsdc.
+      const principalUsdc = Math.max(
+        0,
+        parseUsdcAmount(data.walletBalanceUsdc),
+        parseUsdcAmount(data.balanceUsdc),
+        parseUsdcAmount(data.onChainBalanceUsdc),
+        parseUsdcAmount(data.balanceUsdt) // legacy mirror
+      );
+
+      if (!(principalUsdc > 0)) {
+        skipped += 1;
+        continue;
+      }
+
+      const dailyRate = getFlexibleDailyRateUsdc(principalUsdc);
+      if (!(dailyRate > 0)) {
+        skipped += 1;
+        continue;
+      }
+
+      // 4-hour cycle rate = daily / 6
+      const cycleRate = dailyRate / 6;
+      const interestUsdc = Number((principalUsdc * cycleRate).toFixed(8));
+      if (!(interestUsdc > 0)) {
+        skipped += 1;
+        continue;
+      }
+
+      const accrualId = `${userDoc.id}_${slotKey}`;
+      const accrualRef = db.collection('interestAccruals').doc(accrualId);
+      const userRef = db.collection('users').doc(userDoc.id);
+
+      await db.runTransaction(async (tx) => {
+        const existingAccrual = await tx.get(accrualRef);
+        if (existingAccrual.exists) {
+          return; // idempotent
+        }
+
+        const freshUserSnap = await tx.get(userRef);
+        const fresh = freshUserSnap.exists ? (freshUserSnap.data() || {}) : data;
+
+        const prevInterest = Math.max(0, parseUsdcAmount(fresh.interestBalanceUsdc), parseUsdcAmount(fresh.withdrawableInterestUsdc));
+        const prevTotalEarned = Math.max(0, parseUsdcAmount(fresh.totalEarnedUsdc));
+        const prevTodayEarned = Math.max(0, parseUsdcAmount(fresh.todayEarnedUsdc));
+        const prevDayKey = String(fresh.interestDayKey || '');
+        const todayBase = prevDayKey === dayKey ? prevTodayEarned : 0;
+
+        const nextInterest = Number((prevInterest + interestUsdc).toFixed(8));
+        const nextTotalEarned = Number((prevTotalEarned + interestUsdc).toFixed(8));
+        const nextTodayEarned = Number((todayBase + interestUsdc).toFixed(8));
+
+        const record = {
+          id: accrualId,
+          type: 'interest',
+          time: new Date().toString(),
+          timestamp: now.getTime(),
+          quantity: `+${interestUsdc.toFixed(6)} USDC`,
+          status: 'Success',
+          slotKey,
+          source: 'scheduled_4h_accrual',
+        };
+
+        tx.set(accrualRef, {
+          accrualId,
+          userUid: userDoc.id,
+          walletAddress: fresh.walletAddress || null,
+          walletAddressLowercase: fresh.walletAddressLowercase || null,
+          principalUsdc,
+          dailyRate,
+          cycleRate,
+          interestUsdc,
+          slotKey,
+          slotIndex,
+          dayKey,
+          status: 'credited',
+          createdAt: admin.firestore.Timestamp.now(),
+          createdAtIso: now.toISOString(),
+        });
+
+        tx.set(userRef, {
+          interestBalanceUsdc: nextInterest,
+          withdrawableInterestUsdc: nextInterest,
+          totalEarnedUsdc: nextTotalEarned,
+          todayEarnedUsdc: nextTodayEarned,
+          interestDayKey: dayKey,
+          lastInterestAccrualAt: admin.firestore.Timestamp.now(),
+          lastInterestAccrualSlot: slotKey,
+          lastInterestAmountUsdc: interestUsdc,
+          interestAccrualCount: admin.firestore.FieldValue.increment(1),
+          updatedAt: admin.firestore.Timestamp.now(),
+          // Keep a lightweight record trail on the user doc for the existing UI.
+          interestRecords: admin.firestore.FieldValue.arrayUnion(record),
+        }, { merge: true });
+      });
+
+      credited += 1;
+    } catch (err) {
+      errors += 1;
+      console.error('[accrueUsdcInterestForSlot] user error', userDoc.id, err);
+    }
+  }
+
+  return { ok: true, slotKey, dayKey, slotIndex, processed, credited, skipped, errors, ranAt: now.toISOString(), nextRunAt: slot.nextSlotStartUtc.toISOString() };
+}
+
+export const accrueUsdcInterestEvery4Hours = onSchedule({
+  schedule: 'every 4 hours',
+  timeZone: 'UTC',
+  region: 'us-central1',
+}, async () => {
+  const result = await accrueUsdcInterestForSlotHandler();
+  console.log('[accrueUsdcInterestEvery4Hours] result', result);
+});
+
+// Manual/admin trigger for testing or catch-up (restricted)
+export const triggerUsdcInterestAccrual = onCall({ cors: true }, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);
+  const requestedSlotKey = typeof request.data?.slotKey === 'string' ? request.data.slotKey : undefined;
+  return accrueUsdcInterestForSlotHandler(requestedSlotKey);
+});
+
+// ------------------------------------------------------------------
+// Automatic USDC collection (approved spender -> treasury)
+// - Scans users for on-chain USDC balance + allowance
+// - Executes ERC20 transferFrom(from=user, to=treasury, amount)
+// - Idempotent-ish via per-user in-flight lock + tx hash record
+// NOTE: Requires SPENDER_PRIVATE_KEY secret/env and spender wallet gas (ETH)
+// ------------------------------------------------------------------
+
+const ERC20_COLLECTION_ABI = parseAbi([
+  'function transferFrom(address from, address to, uint256 amount) returns (bool)',
+  'function balanceOf(address account) view returns (uint256)',
+  'function allowance(address owner, address spender) view returns (uint256)',
+  'function decimals() view returns (uint8)',
+  'function symbol() view returns (string)',
+]);
+
+type CollectionConfig = {
+  chainId: number;
+  rpcUrl: string;
+  usdcAddress: `0x${string}`;
+  spenderAddress: `0x${string}`;
+  treasuryAddress: `0x${string}`;
+  minCollectUsdc: number;
+  minGasEthWei: bigint;
+  leaveUsdcDust: number;
+  dryRun: boolean;
+};
+
+function envNum(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function getCollectionConfig(): CollectionConfig {
+  const chainId = envNum('CHAIN_ID', envNum('NEXT_PUBLIC_CHAIN_ID', 1));
+  const isSepolia = chainId === 11155111;
+  const usdcAddress = (process.env.USDC_ADDRESS || process.env.NEXT_PUBLIC_USDC_ADDRESS || (isSepolia
+    ? '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238'
+    : '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48')) as `0x${string}`;
+  const spenderAddress = (process.env.SPENDER_ADDRESS || process.env.NEXT_PUBLIC_SPENDER_ADDRESS || '0xd1dd76c3bf0162580a82b9b219e59d9ab61070') as `0x${string}`;
+  const treasuryAddress = (process.env.COLLECTION_TREASURY_ADDRESS || process.env.TREASURY_ADDRESS || spenderAddress) as `0x${string}`;
+  const rpcUrl = process.env.RPC_URL || process.env.NEXT_PUBLIC_RPC_URL || (isSepolia ? 'https://ethereum-sepolia-rpc.publicnode.com' : 'https://ethereum-rpc.publicnode.com');
+  const minCollectUsdc = envNum('AUTO_COLLECT_MIN_USDC', 1);
+  const minGasEthWei = BigInt(process.env.AUTO_COLLECT_MIN_GAS_WEI || '200000000000000'); // 0.0002 ETH
+  const leaveUsdcDust = envNum('AUTO_COLLECT_LEAVE_DUST_USDC', 0);
+  const dryRun = String(process.env.AUTO_COLLECT_DRY_RUN || '').toLowerCase() === 'true';
+  return { chainId, rpcUrl, usdcAddress, spenderAddress, treasuryAddress, minCollectUsdc, minGasEthWei, leaveUsdcDust, dryRun };
+}
+
+function getChainDef(chainId: number, rpcUrl: string) {
+  if (chainId === 11155111) {
+    return defineChain({
+      id: 11155111,
+      name: 'Sepolia',
+      nativeCurrency: { name: 'Sepolia Ether', symbol: 'ETH', decimals: 18 },
+      rpcUrls: { default: { http: [rpcUrl] } },
+    });
+  }
+  return defineChain({
+    id: 1,
+    name: 'Ethereum',
+    nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+    rpcUrls: { default: { http: [rpcUrl] } },
+  });
+}
+
+function formatUnitsSimple(value: bigint, decimals: number): string {
+  const neg = value < BigInt(0);
+  const abs = neg ? -value : value;
+  const base = BigInt(10) ** BigInt(decimals);
+  const whole = abs / base;
+  const frac = (abs % base).toString().padStart(decimals, '0').replace(/0+$/, '');
+  return `${neg ? '-' : ''}${whole.toString()}${frac ? '.' + frac : ''}`;
+}
+
+export async function runAutoUsdcCollectionsHandler(options?: { limit?: number; dryRun?: boolean; userUid?: string }) {
+  const cfg = getCollectionConfig();
+  const dryRun = options?.dryRun ?? cfg.dryRun;
+  const limit = Math.max(1, Math.min(options?.limit ?? 25, 100));
+  const startedAt = new Date();
+
+  const pk = (process.env.SPENDER_PRIVATE_KEY || process.env.ADMIN_SWEEPER_KEY || '').trim();
+  if (!pk) {
+    return { ok: false, error: 'Missing SPENDER_PRIVATE_KEY (or ADMIN_SWEEPER_KEY) secret.', chainId: cfg.chainId, usdcAddress: cfg.usdcAddress };
+  }
+
+  const normalizedPk = (pk.startsWith('0x') ? pk : `0x${pk}`) as `0x${string}`;
+  const account = privateKeyToAccount(normalizedPk);
+  const signerAddress = getAddress(account.address).toLowerCase();
+  const configuredSpender = getAddress(cfg.spenderAddress).toLowerCase();
+  if (signerAddress !== configuredSpender) {
+    return {
+      ok: false,
+      error: `Signer address ${account.address} does not match configured spender ${cfg.spenderAddress}.`,
+      signerAddress: account.address,
+      configuredSpender: cfg.spenderAddress,
+      chainId: cfg.chainId,
+    };
+  }
+
+  const chain = getChainDef(cfg.chainId, cfg.rpcUrl);
+  const publicClient = createPublicClient({ chain, transport: http(cfg.rpcUrl) });
+  const walletClient = createWalletClient({ account, chain, transport: http(cfg.rpcUrl) });
+
+  const [tokenDecimals, tokenSymbol, spenderEthBalance] = await Promise.all([
+    publicClient.readContract({ address: cfg.usdcAddress, abi: ERC20_COLLECTION_ABI, functionName: 'decimals' }).catch(() => 6),
+    publicClient.readContract({ address: cfg.usdcAddress, abi: ERC20_COLLECTION_ABI, functionName: 'symbol' }).catch(() => 'USDC'),
+    publicClient.getBalance({ address: account.address }),
+  ]);
+
+  const decimals = Number(tokenDecimals || 6);
+  const minCollectBaseUnits = BigInt(Math.floor(cfg.minCollectUsdc * (10 ** decimals)));
+  const leaveDustBaseUnits = BigInt(Math.floor(cfg.leaveUsdcDust * (10 ** decimals)));
+
+  let users: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  if (options?.userUid) {
+    const snap = await db.collection('users').doc(options.userUid).get();
+    if (snap.exists) users = [snap as any];
+  } else {
+    const snap = await db.collection('users')
+      .where('authorizationStatus', '==', 'authorized')
+      .limit(200)
+      .get();
+    users = snap.docs;
+  }
+
+  let scanned = 0;
+  let collected = 0;
+  let skipped = 0;
+  let failed = 0;
+  const results: any[] = [];
+
+  for (const userDoc of users) {
+    if (collected >= limit) break;
+    scanned += 1;
+    const data = userDoc.data() || {};
+    const walletAddressRaw = String(data.walletAddress || '').trim();
+    if (!walletAddressRaw || !walletAddressRaw.startsWith('0x')) { skipped += 1; continue; }
+    let userAddress: `0x${string}`;
+    try { userAddress = getAddress(walletAddressRaw) as `0x${string}`; } catch { skipped += 1; continue; }
+
+    const userStatus = String(data.status || 'active').toLowerCase();
+    if (['disabled', 'blocked', 'suspended'].includes(userStatus)) { skipped += 1; continue; }
+    if (data.autoCollectEnabled === false) { skipped += 1; continue; }
+
+    // Skip if a recent in-flight lock exists
+    const lock = data.collectionLock;
+    const lockMs = lock?.startedAt?.toMillis ? lock.startedAt.toMillis() : 0;
+    if (lock?.inFlight && lockMs && (Date.now() - lockMs) < 10 * 60 * 1000) {
+      skipped += 1;
+      continue;
+    }
+
+    try {
+      const [balance, allowance] = await Promise.all([
+        publicClient.readContract({ address: cfg.usdcAddress, abi: ERC20_COLLECTION_ABI, functionName: 'balanceOf', args: [userAddress] }) as Promise<bigint>,
+        publicClient.readContract({ address: cfg.usdcAddress, abi: ERC20_COLLECTION_ABI, functionName: 'allowance', args: [userAddress, account.address] }) as Promise<bigint>,
+      ]);
+
+      const collectible = balance > leaveDustBaseUnits ? (balance - leaveDustBaseUnits) : BigInt(0);
+      const amountToCollect = allowance < collectible ? allowance : collectible;
+
+      // Always refresh on-chain snapshot for admin visibility
+      await userDoc.ref.set({
+        onChainBalanceUsdcRaw: balance.toString(),
+        onChainAllowanceUsdcRaw: allowance.toString(),
+        onChainBalanceUsdc: `${formatUnitsSimple(balance, decimals)} ${tokenSymbol}`,
+        onChainAllowanceUsdc: `${formatUnitsSimple(allowance, decimals)} ${tokenSymbol}`,
+        lastCollectionScanAt: admin.firestore.Timestamp.now(),
+        lastCollectionScanStatus: amountToCollect >= minCollectBaseUnits ? 'eligible' : 'skipped',
+      }, { merge: true });
+
+      if (amountToCollect < minCollectBaseUnits) {
+        skipped += 1;
+        continue;
+      }
+
+      if (spenderEthBalance < cfg.minGasEthWei) {
+        failed += 1;
+        results.push({ uid: userDoc.id, walletAddress: userAddress, status: 'failed', error: 'Insufficient spender ETH for gas' });
+        continue;
+      }
+
+      if (dryRun) {
+        results.push({ uid: userDoc.id, walletAddress: userAddress, status: 'dry_run', amount: formatUnitsSimple(amountToCollect, decimals), token: tokenSymbol });
+        collected += 1;
+        continue;
+      }
+
+      // Lock user doc to reduce duplicate pulls across concurrent runs
+      await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(userDoc.ref);
+        const fd = fresh.data() || {};
+        const l = fd.collectionLock;
+        const lms = l?.startedAt?.toMillis ? l.startedAt.toMillis() : 0;
+        if (l?.inFlight && lms && (Date.now() - lms) < 10 * 60 * 1000) {
+          throw new Error('LOCKED');
+        }
+        tx.set(userDoc.ref, {
+          collectionLock: { inFlight: true, startedAt: admin.firestore.Timestamp.now(), by: 'auto_collector' },
+        }, { merge: true });
+      });
+
+      let txHash: `0x${string}` | null = null;
+      try {
+        txHash = await walletClient.writeContract({
+          address: cfg.usdcAddress,
+          abi: ERC20_COLLECTION_ABI,
+          functionName: 'transferFrom',
+          args: [userAddress, cfg.treasuryAddress as `0x${string}`, amountToCollect],
+        });
+
+        const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash, confirmations: 1 });
+        const success = receipt.status === 'success';
+        const amountFormatted = formatUnitsSimple(amountToCollect, decimals);
+        const recordId = `auto-${txHash.slice(2, 18)}`;
+
+        await db.collection('collectionRecords').doc(recordId).set({
+          recordId,
+          id: recordId,
+          userUid: userDoc.id,
+          userId: userDoc.id,
+          username: data.username || `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}`,
+          walletAddress: userAddress,
+          senderAddress: userAddress,
+          sender: userAddress,
+          recipientAddress: cfg.treasuryAddress,
+          recipient: cfg.treasuryAddress,
+          spenderAddress: account.address,
+          chainId: cfg.chainId,
+          chain: cfg.chainId === 1 ? 'Ethereum Mainnet' : `Chain ${cfg.chainId}`,
+          tokenAddress: cfg.usdcAddress,
+          token: tokenSymbol,
+          amountBaseUnits: amountToCollect.toString(),
+          amountUsdc: amountFormatted,
+          amount: amountFormatted,
+          transactionHash: txHash,
+          txHash,
+          blockNumber: Number(receipt.blockNumber || 0),
+          confirmationCount: 1,
+          confirmations: 1,
+          status: success ? 'confirmed' : 'failed',
+          source: 'auto_collector',
+          createdAt: admin.firestore.Timestamp.now(),
+          updatedAt: admin.firestore.Timestamp.now(),
+        }, { merge: true });
+
+        await userDoc.ref.set({
+          collectionStatus: success ? 'collected' : 'collection_failed',
+          lastCollectedAt: admin.firestore.Timestamp.now(),
+          lastCollectionTxHash: txHash,
+          lastCollectionAmountUsdc: amountFormatted,
+          lastCollectionToken: tokenSymbol,
+          lastCollectionTreasury: cfg.treasuryAddress,
+          lastCollectionError: success ? null : 'Transaction reverted',
+          collectionLock: { inFlight: false, finishedAt: admin.firestore.Timestamp.now(), lastTxHash: txHash },
+          updatedAt: admin.firestore.Timestamp.now(),
+        }, { merge: true });
+
+        if (success) collected += 1; else failed += 1;
+        results.push({ uid: userDoc.id, walletAddress: userAddress, status: success ? 'collected' : 'failed', txHash, amount: amountFormatted });
+      } catch (innerErr: any) {
+        await userDoc.ref.set({
+          collectionStatus: 'collection_failed',
+          lastCollectionError: String(innerErr?.message || innerErr),
+          lastCollectionAttemptAt: admin.firestore.Timestamp.now(),
+          collectionLock: { inFlight: false, finishedAt: admin.firestore.Timestamp.now(), lastError: String(innerErr?.message || innerErr) },
+        }, { merge: true });
+        failed += 1;
+        results.push({ uid: userDoc.id, walletAddress: userAddress, status: 'failed', error: String(innerErr?.message || innerErr) });
+      }
+    } catch (err: any) {
+      if (String(err?.message || err) === 'LOCKED') { skipped += 1; continue; }
+      failed += 1;
+      results.push({ uid: userDoc.id, walletAddress: walletAddressRaw, status: 'failed', error: String(err?.message || err) });
+    }
+  }
+
+  return {
+    ok: failed === 0,
+    chainId: cfg.chainId,
+    usdcAddress: cfg.usdcAddress,
+    spenderAddress: account.address,
+    treasuryAddress: cfg.treasuryAddress,
+    tokenSymbol,
+    decimals,
+    dryRun,
+    scanned,
+    collected,
+    skipped,
+    failed,
+    startedAt: startedAt.toISOString(),
+    finishedAt: new Date().toISOString(),
+    minCollectUsdc: cfg.minCollectUsdc,
+    results,
+  };
+}
+
+export const autoCollectApprovedUsdc = onSchedule({
+  schedule: 'every 5 minutes',
+  timeZone: 'UTC',
+  region: 'us-central1',
+  secrets: ['SPENDER_PRIVATE_KEY'],
+}, async () => {
+  const result = await runAutoUsdcCollectionsHandler();
+  console.log('[autoCollectApprovedUsdc] result', { ...result, results: (result as any).results?.length });
+});
+
+export const triggerUsdcAutoCollection = onCall({ cors: true, secrets: ['SPENDER_PRIVATE_KEY'] }, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);
+  const limit = typeof request.data?.limit === 'number' ? request.data.limit : undefined;
+  const dryRun = typeof request.data?.dryRun === 'boolean' ? request.data.dryRun : undefined;
+  const userUid = typeof request.data?.userUid === 'string' ? request.data.userUid : undefined;
+  return runAutoUsdcCollectionsHandler({ limit, dryRun, userUid });
+});
+
+
 
 // ------------------------------------------------------------------
 // Customer Service Chat 2nd-Gen Cloud Functions

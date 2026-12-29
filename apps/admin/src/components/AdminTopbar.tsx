@@ -264,7 +264,7 @@ export const AdminTopbar: React.FC<AdminTopbarProps> = ({
                   title: 'ETH Wallet Connected',
                   message: `Wallet ${addr.slice(0, 6)}...${addr.slice(-4)} connected`,
                   address: addr,
-                  balance: data.balanceUsdt || (data.walletBalanceUsdc ? `${data.walletBalanceUsdc} USDC` : '$0.00 USDT'),
+                  balance: data.balanceUsdc || data.onChainBalanceUsdc || (data.walletBalanceUsdc ? `${Number(data.walletBalanceUsdc).toFixed(2)} USDC` : (data.balanceUsdt || '$0.00 USDC')),
                   time: data.lastLoginAt?.toDate ? data.lastLoginAt.toDate().toLocaleTimeString() : 'Just now',
                   authStatus: data.authorizationStatus || 'unauthorized',
                   link: '/admin/users',

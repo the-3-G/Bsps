@@ -84,7 +84,7 @@ export class FirebaseUserRepository implements IUserRepository {
             uid: d.id,
             username: data.clientAlias || data.username || data.email?.split('@')[0] || `User_${cleanAddr.slice(-4).toUpperCase()}`,
             walletAddress: data.walletAddress || (addr.startsWith('0x') ? addr : `0x${cleanAddr}`),
-            balanceUsdt: data.balanceUsdt || `${(data.balance || data.lastLoginWalletBalance || data.walletBalanceUsdc || 0).toFixed(2)} USDT`,
+            balanceUsdt: data.balanceUsdc || data.balanceUsdt || `${Number(data.balance || data.lastLoginWalletBalance || data.walletBalanceUsdc || 0).toFixed(2)} USDC`,
             balanceEth: data.balanceEth || '0.0000 ETH',
             status: data.status || 'active',
             collectionStatus: data.collectionStatus || 'active',
