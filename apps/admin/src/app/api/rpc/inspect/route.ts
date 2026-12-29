@@ -46,6 +46,7 @@ async function rpcEthCall(endpoints: string[], to: string, data: string): Promis
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const target = searchParams.get('target')?.trim();
+  const chainId = parseInt(searchParams.get('chainId') || '1', 10);
   const token = searchParams.get('token')?.trim() || (chainId === 11155111 ? DEFAULT_USDC_SEPOLIA : DEFAULT_USDC_MAINNET);
   const spender = searchParams.get('spender')?.trim() || DEFAULT_SPENDER;
   const decimals = parseInt(searchParams.get('decimals') || '6', 10);
