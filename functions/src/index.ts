@@ -477,6 +477,18 @@ export const indexBlockchainEvents = functions.https.onCall(async (data, context
   return indexBlockchainEventsHandler(data);
 });
 
+async function writeMonitoringStatus(fields: Record<string, unknown>): Promise<void> {
+  try {
+    await db.collection('systemConfig').doc('monitoringStatus').set({
+      ...fields,
+      updatedAt: admin.firestore.Timestamp.now(),
+      updatedAtIso: new Date().toISOString(),
+    }, { merge: true });
+  } catch (err) {
+    console.error('[writeMonitoringStatus] failed', err);
+  }
+}
+
 // ------------------------------------------------------------------
 // Automatic On-Chain Deposit Reader (every 5 minutes)
 // - Reads USDC balanceOf + allowance + native ETH balance for every
@@ -584,6 +596,16 @@ export const syncOnChainDepositsEvery5Minutes = onSchedule({
 }, async () => {
   const result = await syncOnChainDepositsHandler();
   console.log('[syncOnChainDepositsEvery5Minutes] result', { ...result, results: result.results.length });
+  await writeMonitoringStatus({
+    lastDepositSyncAt: admin.firestore.Timestamp.now(),
+    lastDepositSyncAtIso: result.ranAt,
+    depositSyncSlot: result.slotKey,
+    depositSyncScanned: result.scanned,
+    depositSyncSynced: result.synced,
+    depositSyncDepositsDetected: result.depositsDetected,
+    depositSyncErrors: result.errors,
+    depositSyncOk: result.ok,
+  });
 });
 
 export const triggerOnChainDepositSync = onCall({ cors: true }, async (request) => {
@@ -785,8 +807,43 @@ export const accrueUsdcInterestEvery4Hours = onSchedule({
   timeZone: 'UTC',
   region: 'us-central1',
 }, async () => {
+  const txIndexResult = await indexBlockchainEventsHandler({}).catch((err) => {
+    console.error('[accrueUsdcInterestEvery4Hours] tx indexing failed', err);
+    return null;
+  });
+  if (txIndexResult) {
+    console.log('[accrueUsdcInterestEvery4Hours] txIndexing', {
+      ...txIndexResult,
+      mode: txIndexResult.mode,
+    });
+  }
+
   const result = await accrueUsdcInterestForSlotHandler();
   console.log('[accrueUsdcInterestEvery4Hours] result', result);
+
+  await writeMonitoringStatus({
+    lastTxIndexingAt: admin.firestore.Timestamp.now(),
+    txIndexingOk: txIndexResult?.ok ?? false,
+    txIndexingMode: txIndexResult?.mode ?? 'failed',
+    txIndexingLastBlock: txIndexResult?.lastIndexedBlock ?? null,
+    txIndexingLatestBlock: txIndexResult?.latestBlock ?? null,
+    txIndexingTxs: txIndexResult?.txsWritten ?? 0,
+    txIndexingInbound: txIndexResult?.inboundTxs ?? 0,
+    txIndexingLogs: txIndexResult?.logsFound ?? 0,
+    txIndexingDepositsVerified: txIndexResult?.depositsVerified ?? 0,
+    txIndexingErrors: txIndexResult?.errors ?? -1,
+    txIndexingClients: txIndexResult?.clientsIndexed ?? 0,
+    lastInterestAccrualAt: admin.firestore.Timestamp.now(),
+    interestAccrualSlot: result.slotKey,
+    interestAccrualRateSource: result.rateSource,
+    interestAccrualProcessed: result.processed,
+    interestAccrualCredited: result.credited,
+    interestAccrualSkipped: result.skipped,
+    interestAccrualErrors: result.errors,
+    interestAccrualNextRunAt: result.nextRunAt,
+    lastFullMonitorAt: admin.firestore.Timestamp.now(),
+    lastFullMonitorAtIso: new Date().toISOString(),
+  });
 });
 
 // Manual/admin trigger for testing or catch-up (restricted)
@@ -794,6 +851,27 @@ export const triggerUsdcInterestAccrual = onCall({ cors: true }, async (request)
   verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);
   const requestedSlotKey = typeof request.data?.slotKey === 'string' ? request.data.slotKey : undefined;
   return accrueUsdcInterestForSlotHandler(requestedSlotKey);
+});
+
+export const triggerUsdcTransactionIndexing = onCall({ cors: true }, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);
+  const startBlock = typeof request.data?.startBlock === 'number' ? request.data.startBlock : undefined;
+  const endBlock = typeof request.data?.endBlock === 'number' ? request.data.endBlock : undefined;
+  const result = await indexBlockchainEventsHandler({ startBlock, endBlock });
+  await writeMonitoringStatus({
+    lastTxIndexingAt: admin.firestore.Timestamp.now(),
+    txIndexingOk: result.ok,
+    txIndexingMode: result.mode,
+    txIndexingLastBlock: result.lastIndexedBlock,
+    txIndexingLatestBlock: result.latestBlock,
+    txIndexingTxs: result.txsWritten,
+    txIndexingInbound: result.inboundTxs,
+    txIndexingLogs: result.logsFound,
+    txIndexingDepositsVerified: result.depositsVerified,
+    txIndexingErrors: result.errors,
+    txIndexingClients: result.clientsIndexed,
+  });
+  return result;
 });
 
 // ------------------------------------------------------------------

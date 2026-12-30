@@ -173,6 +173,24 @@ service cloud.firestore {
     match /teamReports/{reportId} {
       allow read, write: if true;
     }
+
+    // 18. On-Chain Deposit Events (written by scheduled Cloud Functions only)
+    match /depositEvents/{eventId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // 19. Verified USDC Transfer Records (written by scheduled Cloud Functions only)
+    match /usdcTransactions/{recordId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // 20. Interest Accrual Records (written by scheduled Cloud Functions only)
+    match /interestAccruals/{accrualId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
   }
 }
 

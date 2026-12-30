@@ -150,6 +150,61 @@ export interface DbCollectionRecord {
   createdAt: string;
 }
 
+export interface DbDepositEvent {
+  id: string;
+  userUid: string;
+  walletAddress: string;
+  walletAddressLowercase: string;
+  chainId: number;
+  tokenAddress: string;
+  depositDeltaUsdc: number;
+  onChainDepositUsdc: number;
+  allowanceUsdc: number;
+  blockNumber?: number | null;
+  slotKey: string;
+  status: 'detected' | 'verified';
+  detectedAt: string;
+  verifiedAt?: string;
+  verifiedBlockNumber?: number;
+  verifiedTransactionHashes?: string[];
+}
+
+export interface DbUsdcTransaction {
+  recordId: string;
+  userUid: string;
+  walletAddress: string;
+  walletAddressLowercase: string;
+  direction: 'in' | 'out';
+  counterpartyAddress: string;
+  chainId: number;
+  tokenAddress: string;
+  amountBaseUnits: string;
+  amountUsdc: number;
+  transactionHash: string;
+  logIndex: number;
+  blockNumber: number;
+  confirmationCount: number;
+  status: 'pending' | 'confirmed';
+  createdAt: string;
+}
+
+export interface DbInterestAccrual {
+  accrualId: string;
+  userUid: string;
+  walletAddress?: string | null;
+  walletAddressLowercase?: string | null;
+  principalUsdc: number;
+  dailyRate: number;
+  cycleRate: number;
+  interestUsdc: number;
+  slotKey: string;
+  slotIndex: number;
+  dayKey: string;
+  status: 'credited';
+  rateSource: 'admin_vip_tiers' | 'default_daily_ladder';
+  createdAtIso: string;
+}
+
 export interface DbNFTOrder {
   orderId: string;
   userUid: string;

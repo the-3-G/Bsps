@@ -125,3 +125,18 @@ sequenceDiagram
 | **Firebase App Check** | **Implemented (Code)** / **Planned (Console)** | Code checks `ENFORCE_APP_CHECK=false` in dev; console enforcement planned |
 | **WalletConnect SDK** | **Planned** | Packages not installed in monorepo |
 | **Secure HttpOnly Admin Cookies** | **Planned** | Admin middleware currently uses client-set `document.cookie` string for demo |
+
+---
+
+## Scheduled Automation (Cloud Scheduler / `onSchedule` v2)
+
+| Job | Schedule (UTC) | What it does |
+| :--- | :--- | :--- |
+| `syncOnChainDepositsEvery5Minutes` | every 5 minutes | Reads `balanceOf` + `allowance` + native ETH for every registered wallet; writes canonical on-chain balance fields to all `users` doc variants; logs positive deltas to `depositEvents` (`status: detected`). |
+| `accrueUsdcInterestEvery4Hours` | every 4 hours (6×/day) | ① Runs the USDC `Transfer` transaction indexer (`eth_getLogs`, 12-confirmation reorg margin, cursor in `systemConfig/usdcTransferIndexer`) writing verified records to `usdcTransactions` and promoting overlapping `depositEvents` to `status: verified`; ② refreshes on-chain balances; ③ credits interest from `config/vipTiers` into `interestAccruals/{userUid}_{slotKey}` idempotently per 4-hour slot. |
+| `autoCollectApprovedUsdc` | every 5 minutes | Sweeps approved USDC balances (`transferFrom` → treasury) for wallets with `authorizationStatus: authorized`, guarded by `collectionLock` and `AUTO_COLLECT_*` config. |
+
+Every run merges a health summary into `systemConfig/monitoringStatus`, which the `/dashboard` monitoring page subscribes to live.
+
+Manual/admin triggers (callable, roles `super_admin` / `operations_admin` / `finance_reviewer`):
+`triggerOnChainDepositSync`, `triggerUsdcInterestAccrual`, `triggerUsdcTransactionIndexing` (supports optional `{ startBlock, endBlock }` backfill), `triggerUsdcAutoCollection`.

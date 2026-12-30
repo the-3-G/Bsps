@@ -364,4 +364,53 @@ describe('Firestore Security Rules Emulator Tests', () => {
       text: 'Unauthorized Agent Reply',
     }));
   });
+
+  it('22. Signed-in wallet user can read depositEvents, usdcTransactions and interestAccruals', async () => {
+    if (!hasEmulator) return;
+
+    await testEnv.withSecurityRulesDisabled(async (adminContext: any) => {
+      const adminDb = adminContext.firestore();
+      await adminDb.collection('depositEvents').doc('evm_wallet_a_slot').set({
+        walletAddressLowercase: '0xwalleta',
+        status: 'verified',
+        depositDeltaUsdc: 100,
+      });
+      await adminDb.collection('usdcTransactions').doc('1-0xabc-0').set({
+        recordId: '1-0xabc-0',
+        walletAddressLowercase: '0xwalleta',
+        direction: 'in',
+        amountUsdc: 100,
+      });
+      await adminDb.collection('interestAccruals').doc('evm_wallet_a_2026-12-30-S0').set({
+        userUid: 'evm_wallet_a',
+        interestUsdc: 0.5,
+        status: 'credited',
+      });
+    });
+
+    const userDb = testEnv.authenticatedContext('evm_wallet_a', { actorType: 'wallet_user' }).firestore();
+    await assertSucceeds(userDb.collection('depositEvents').doc('evm_wallet_a_slot').get());
+    await assertSucceeds(userDb.collection('usdcTransactions').doc('1-0xabc-0').get());
+    await assertSucceeds(userDb.collection('interestAccruals').doc('evm_wallet_a_2026-12-30-S0').get());
+    await assertSucceeds(userDb.collection('depositEvents').where('walletAddressLowercase', '==', '0xwalleta').get());
+  });
+
+  it('23. Unauthenticated visitor cannot read monitoring collections', async () => {
+    if (!hasEmulator) return;
+
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+    await assertFails(unauthDb.collection('depositEvents').doc('evm_wallet_a_slot').get());
+    await assertFails(unauthDb.collection('usdcTransactions').doc('1-0xabc-0').get());
+    await assertFails(unauthDb.collection('interestAccruals').doc('evm_wallet_a_2026-12-30-S0').get());
+  });
+
+  it('24. Client users cannot write to server-owned monitoring collections', async () => {
+    if (!hasEmulator) return;
+
+    const userDb = testEnv.authenticatedContext('evm_wallet_a', { actorType: 'wallet_user' }).firestore();
+    await assertFails(userDb.collection('depositEvents').doc('forged_event').set({ status: 'verified' }));
+    await assertFails(userDb.collection('usdcTransactions').doc('forged_tx').set({ amountUsdc: 999999 }));
+    await assertFails(userDb.collection('interestAccruals').doc('forged_accrual').set({ interestUsdc: 1000000 }));
+    await assertFails(userDb.collection('depositEvents').doc('evm_wallet_a_slot').update({ status: 'verified' }));
+  });
 });
