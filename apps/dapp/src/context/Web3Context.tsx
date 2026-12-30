@@ -7,8 +7,17 @@ import { doc, getDoc, setDoc, addDoc, collection, serverTimestamp } from 'fireba
 import { httpsCallable } from 'firebase/functions';
 import { sanitizeAndChecksumAddress, encodeErc20Allowance, loadChainConfig } from '@bspc/web3';
 
-const SEPOLIA_CHAIN_ID = 11155111;
-const SEPOLIA_HEX_CHAIN_ID = '0xaa36a7';
+let cachedChainConfig: ReturnType<typeof loadChainConfig> | null = null;
+function getActiveChainConfig() {
+  if (!cachedChainConfig) {
+    cachedChainConfig = loadChainConfig();
+  }
+  return cachedChainConfig;
+}
+
+const ACTIVE_CHAIN_CONFIG = getActiveChainConfig();
+const ACTIVE_CHAIN_ID = ACTIVE_CHAIN_CONFIG.chainId;
+const ACTIVE_CHAIN_HEX = `0x${ACTIVE_CHAIN_ID.toString(16)}`;
 
 type WalletBalanceResult = {
   ethBalance: string;
@@ -33,6 +42,7 @@ function getUsdcCandidates(chainConfig: any, chainId?: number | null) {
     if (bl === configured.toLowerCase()) return 1;
     if (chainId === 1) return al === mainnetUsdc.toLowerCase() ? -1 : bl === mainnetUsdc.toLowerCase() ? 1 : 0;
     if (chainId === 11155111) return al === sepoliaUsdc.toLowerCase() ? -1 : bl === sepoliaUsdc.toLowerCase() ? 1 : 0;
+    if (chainId === ACTIVE_CHAIN_ID) return al === configured.toLowerCase() ? -1 : bl === configured.toLowerCase() ? 1 : 0;
     return 0;
   });
   const seen = new Set<string>();
@@ -73,7 +83,7 @@ async function fetchWalletBalances(provider: any, walletAddress: string, chainId
       } catch {
         chainConfig = {
           usdcAddress: chainId === 1 ? '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48' : '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
-          spenderAddress: '0xd1dd76c3bf0162580a82b9b219e59d9ab61070',
+          spenderAddress: '0x07270fDBb8FdD6e3f3505b4F5d53299951E0b49F',
           decimals: 6,
         };
       }
@@ -344,8 +354,8 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
     const handleChainChanged = (newHexChainId: string) => {
       const parsedChainId = parseInt(newHexChainId, 16);
       setChainId(parsedChainId);
-      if (parsedChainId !== SEPOLIA_CHAIN_ID) {
-        setError('Unsupported network. Please switch to Sepolia Testnet.');
+      if (parsedChainId !== ACTIVE_CHAIN_ID) {
+        setError(`Unsupported network. Please switch to ${ACTIVE_CHAIN_CONFIG.name} (Chain ID ${ACTIVE_CHAIN_ID}).`);
       } else {
         setError(null);
       }
@@ -422,7 +432,7 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
       const provider = getEthereumProvider();
 
       let connectedAddress = address || '0x95222290DD7278Aa3Ddd389Cc1E1d165CC4BAfe5';
-      let currentChainId = SEPOLIA_CHAIN_ID;
+      let currentChainId = ACTIVE_CHAIN_ID;
 
       if (provider && !isMock) {
         try {
@@ -450,8 +460,8 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
       setIsConnected(true);
       setAuthStep('authenticated');
 
-      if (currentChainId !== SEPOLIA_CHAIN_ID) {
-        console.info('Wallet connected on non-Sepolia chain:', currentChainId);
+      if (currentChainId !== ACTIVE_CHAIN_ID) {
+        console.info('Wallet connected on unsupported chain:', currentChainId, 'expected:', ACTIVE_CHAIN_ID);
       }
 
       // Step 2: Request Challenge from Cloud Function or generate locally
@@ -573,7 +583,7 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
       setIsConnected(true);
       setAuthStep('authenticated');
       localStorage.setItem('user-address', address);
-      localStorage.setItem('user-chain-id', (chainId || SEPOLIA_CHAIN_ID).toString());
+      localStorage.setItem('user-chain-id', (chainId || ACTIVE_CHAIN_ID).toString());
     } catch (err: any) {
       setError(err?.message || 'Signature verification failed.');
       setAuthStep('idle');
@@ -599,21 +609,43 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
     localStorage.removeItem('user-chain-id');
   };
 
-  const switchNetwork = async (targetChainId = SEPOLIA_CHAIN_ID) => {
+  const switchNetwork = async (targetChainId = ACTIVE_CHAIN_ID) => {
     const provider = getEthereumProvider();
     if (!provider) {
       setError('No wallet provider available to switch networks.');
       return;
     }
 
+    const targetHex = `0x${targetChainId.toString(16)}`;
     try {
       await provider.request({
         method: 'wallet_switchEthereumChain',
-        params: [{ chainId: SEPOLIA_HEX_CHAIN_ID }],
+        params: [{ chainId: targetHex }],
       });
       setChainId(targetChainId);
       setError(null);
     } catch (err: any) {
+      // 4902 = unrecognized chain, add it to the wallet then retry switching
+      if (err?.code === 4902 || String(err?.message || '').includes('Unrecognized chain')) {
+        try {
+          await provider.request({
+            method: 'wallet_addEthereumChain',
+            params: [{
+              chainId: targetHex,
+              chainName: ACTIVE_CHAIN_CONFIG.name,
+              nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+              rpcUrls: [ACTIVE_CHAIN_CONFIG.rpcUrl],
+              blockExplorerUrls: [ACTIVE_CHAIN_CONFIG.explorerUrl],
+            }],
+          });
+          setChainId(targetChainId);
+          setError(null);
+          return;
+        } catch (addErr: any) {
+          setError(addErr?.message || 'Failed to add network to wallet.');
+          return;
+        }
+      }
       setError(err?.message || 'Failed to switch network.');
     }
   };
@@ -631,7 +663,7 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
         error,
         providerName,
         isBitgetWalletAvailable,
-        isUnsupportedNetwork: chainId !== null && chainId !== SEPOLIA_CHAIN_ID,
+        isUnsupportedNetwork: chainId !== null && chainId !== ACTIVE_CHAIN_ID,
         authStep,
         challengeMessage,
         challengeId,

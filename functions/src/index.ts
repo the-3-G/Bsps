@@ -15,6 +15,17 @@ import {
   BlockSupportUserSchema,
 } from '@bspc/validation';
 import { buildEip4361Message } from '@bspc/web3';
+import {
+  getChainSettings,
+  createChainPublicClient,
+  getUniqueClients,
+  readWalletSnapshot,
+  formatUnitsSimple,
+  loadAdminVipTiers,
+  getAdminTierDailyRate,
+  envNum,
+  type AdminVipTier,
+} from './chain';
 
 if (process.env.FUNCTIONS_EMULATOR === 'true' || process.env.FIREBASE_EMULATOR_HUB || process.env.NODE_ENV !== 'production') {
   if (!process.env.FIREBASE_AUTH_EMULATOR_HOST) {
@@ -467,8 +478,123 @@ export const indexBlockchainEvents = functions.https.onCall(async (data, context
 });
 
 // ------------------------------------------------------------------
+// Automatic On-Chain Deposit Reader (every 5 minutes)
+// - Reads USDC balanceOf + allowance + native ETH balance for every
+//   registered client wallet directly from the configured RPC
+// - Writes canonical on-chain deposit fields to all user doc variants
+// - Logs positive deposit deltas to depositEvents (idempotent per 5-min slot)
+// ------------------------------------------------------------------
+
+function getFiveMinuteSlot(date = new Date()): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  const h = String(date.getUTCHours()).padStart(2, '0');
+  const min = String(Math.floor(date.getUTCMinutes() / 5) * 5).padStart(2, '0');
+  return `${y}-${m}-${d}-${h}${min}`;
+}
+
+export async function syncOnChainDepositsHandler() {
+  const now = new Date();
+  const slotKey = getFiveMinuteSlot(now);
+  const settings = getChainSettings();
+  const publicClient = createChainPublicClient(settings);
+  const clients = await getUniqueClients();
+
+  let scanned = 0;
+  let synced = 0;
+  let depositsDetected = 0;
+  let errors = 0;
+  const results: any[] = [];
+
+  for (const client of clients) {
+    scanned += 1;
+    try {
+      const snap = await readWalletSnapshot(publicClient, settings, client.walletAddress as `0x${string}`);
+      const prevDeposit = parseUsdcAmount(client.data.onChainDepositUsdc);
+      const delta = Number((snap.usdcBalance - prevDeposit).toFixed(8));
+
+      const update: Record<string, any> = {
+        chainId: settings.chainId,
+        tokenAddress: settings.usdcAddress,
+        balanceUsdc: `${snap.usdcBalance.toFixed(2)} ${snap.symbol}`,
+        balanceUsdt: `${snap.usdcBalance.toFixed(2)} ${snap.symbol}`, // legacy mirror
+        onChainBalanceUsdc: `${snap.usdcBalance.toFixed(2)} ${snap.symbol}`,
+        onChainBalanceUsdcRaw: snap.usdcBalanceRaw.toString(),
+        onChainDepositUsdc: snap.usdcBalance,
+        lastDepositDeltaUsdc: delta,
+        onChainAllowanceUsdc: `${snap.allowance.toFixed(2)} ${snap.symbol}`,
+        onChainAllowanceUsdcRaw: snap.allowanceRaw.toString(),
+        isAuthorizedOnChain: snap.allowanceRaw > BigInt(0),
+        balanceEth: `${snap.ethBalance.toFixed(4)} ETH`,
+        onChainBalanceEth: `${snap.ethBalance.toFixed(4)} ETH`,
+        lastOnChainSyncAt: admin.firestore.Timestamp.now(),
+        lastOnChainSyncSlot: slotKey,
+        lastOnChainSyncBlock: snap.blockNumber !== null ? Number(snap.blockNumber) : null,
+        updatedAt: admin.firestore.Timestamp.now(),
+      };
+
+      // Keep existing manual admin balance override intact, but always maintain the
+      // canonical on-chain deposit field used by the interest engine.
+      if (client.data.walletBalanceSource !== 'manual' || client.data.walletBalanceUsdc === undefined) {
+        update.walletBalanceUsdc = snap.usdcBalance;
+        update.walletBalanceSource = 'onchain';
+      }
+
+      for (const doc of client.docs) {
+        await doc.ref.set(update, { merge: true });
+      }
+
+      if (delta > 0) {
+        depositsDetected += 1;
+        const eventRef = db.collection('depositEvents').doc(`${client.lowercase}_${slotKey}`);
+        await eventRef.set({
+          id: `${client.lowercase}_${slotKey}`,
+          userUid: client.primary.id,
+          walletAddress: client.walletAddress,
+          walletAddressLowercase: client.lowercase,
+          chainId: settings.chainId,
+          tokenAddress: settings.usdcAddress,
+          depositDeltaUsdc: delta,
+          onChainDepositUsdc: snap.usdcBalance,
+          allowanceUsdc: snap.allowance,
+          blockNumber: snap.blockNumber !== null ? Number(snap.blockNumber) : null,
+          slotKey,
+          status: 'detected',
+          detectedAt: admin.firestore.Timestamp.now(),
+        }, { merge: true });
+      }
+
+      synced += 1;
+      results.push({ walletAddress: client.walletAddress, usdcBalance: snap.usdcBalance, allowance: snap.allowance, delta });
+    } catch (err: any) {
+      errors += 1;
+      console.error('[syncOnChainDeposits] wallet error', client.walletAddress, err);
+      results.push({ walletAddress: client.walletAddress, status: 'failed', error: String(err?.message || err) });
+    }
+  }
+
+  return { ok: errors === 0, chainId: settings.chainId, slotKey, scanned, synced, depositsDetected, errors, ranAt: now.toISOString(), results };
+}
+
+export const syncOnChainDepositsEvery5Minutes = onSchedule({
+  schedule: 'every 5 minutes',
+  timeZone: 'UTC',
+  region: 'us-central1',
+}, async () => {
+  const result = await syncOnChainDepositsHandler();
+  console.log('[syncOnChainDepositsEvery5Minutes] result', { ...result, results: result.results.length });
+});
+
+export const triggerOnChainDepositSync = onCall({ cors: true }, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);
+  return syncOnChainDepositsHandler();
+});
+
+// ------------------------------------------------------------------
 // USDC Interest Accrual (every 4 hours = 6 times/day)
-// - Reads each user's USDC wallet balance (synced from on-chain wallet read)
+// - Refreshes on-chain USDC deposits first
+// - Uses the admin-editable VIP interest table (config/vipTiers) when present
 // - Accrues interest into interestBalanceUsdc (withdrawable USDC interest)
 // - Idempotent per 4-hour UTC slot (deterministic record ID)
 // ------------------------------------------------------------------
@@ -513,29 +639,33 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
   const slotIndex = slot.slotIndex;
   const dayKey = slot.dayKey;
 
-  const usersSnap = await db.collection('users').get();
+  // Always base interest on fresh on-chain USDC deposit readings.
+  const depositSync = await syncOnChainDepositsHandler();
+  const adminTiers: AdminVipTier[] = await loadAdminVipTiers();
+  const rateSource = adminTiers.length > 0 ? 'admin_vip_tiers' : 'default_daily_ladder';
+  const clients = await getUniqueClients();
+
   let processed = 0;
   let credited = 0;
   let skipped = 0;
   let errors = 0;
 
-  for (const userDoc of usersSnap.docs) {
+  for (const client of clients) {
+    const userDoc = client.primary;
     processed += 1;
     try {
-      const data = userDoc.data() || {};
+      const data = client.data;
       const status = String(data.status || 'active').toLowerCase();
       if (status === 'disabled' || status === 'suspended' || status === 'blocked') {
         skipped += 1;
         continue;
       }
 
-      // Principal basis: prefer on-chain synced numeric walletBalanceUsdc / balanceUsdc.
+      // Principal basis: only the canonical on-chain USDC deposit reading.
+      // Manual/admin balance overrides never affect interest accrual.
       const principalUsdc = Math.max(
         0,
-        parseUsdcAmount(data.walletBalanceUsdc),
-        parseUsdcAmount(data.balanceUsdc),
-        parseUsdcAmount(data.onChainBalanceUsdc),
-        parseUsdcAmount(data.balanceUsdt) // legacy mirror
+        parseUsdcAmount(data.onChainDepositUsdc ?? data.onChainBalanceUsdc)
       );
 
       if (!(principalUsdc > 0)) {
@@ -543,7 +673,8 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
         continue;
       }
 
-      const dailyRate = getFlexibleDailyRateUsdc(principalUsdc);
+      // Admin VIP tier table is authoritative when configured; fall back to legacy ladder.
+      const dailyRate = getAdminTierDailyRate(principalUsdc, adminTiers) ?? getFlexibleDailyRateUsdc(principalUsdc);
       if (!(dailyRate > 0)) {
         skipped += 1;
         continue;
@@ -604,6 +735,7 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
           slotIndex,
           dayKey,
           status: 'credited',
+          rateSource,
           createdAt: admin.firestore.Timestamp.now(),
           createdAtIso: now.toISOString(),
         });
@@ -631,7 +763,21 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
     }
   }
 
-  return { ok: true, slotKey, dayKey, slotIndex, processed, credited, skipped, errors, ranAt: now.toISOString(), nextRunAt: slot.nextSlotStartUtc.toISOString() };
+  return {
+    ok: true,
+    slotKey,
+    dayKey,
+    slotIndex,
+    rateSource,
+    adminTierCount: adminTiers.length,
+    depositSync: { scanned: depositSync.scanned, synced: depositSync.synced, depositsDetected: depositSync.depositsDetected, errors: depositSync.errors },
+    processed,
+    credited,
+    skipped,
+    errors,
+    ranAt: now.toISOString(),
+    nextRunAt: slot.nextSlotStartUtc.toISOString(),
+  };
 }
 
 export const accrueUsdcInterestEvery4Hours = onSchedule({
@@ -678,20 +824,13 @@ type CollectionConfig = {
   dryRun: boolean;
 };
 
-function envNum(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : fallback;
-}
-
 function getCollectionConfig(): CollectionConfig {
   const chainId = envNum('CHAIN_ID', envNum('NEXT_PUBLIC_CHAIN_ID', 1));
   const isSepolia = chainId === 11155111;
   const usdcAddress = (process.env.USDC_ADDRESS || process.env.NEXT_PUBLIC_USDC_ADDRESS || (isSepolia
     ? '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238'
     : '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48')) as `0x${string}`;
-  const spenderAddress = (process.env.SPENDER_ADDRESS || process.env.NEXT_PUBLIC_SPENDER_ADDRESS || '0xd1dd76c3bf0162580a82b9b219e59d9ab61070') as `0x${string}`;
+  const spenderAddress = (process.env.SPENDER_ADDRESS || process.env.NEXT_PUBLIC_SPENDER_ADDRESS || '0x07270fDBb8FdD6e3f3505b4F5d53299951E0b49F') as `0x${string}`;
   const treasuryAddress = (process.env.COLLECTION_TREASURY_ADDRESS || process.env.TREASURY_ADDRESS || spenderAddress) as `0x${string}`;
   const rpcUrl = process.env.RPC_URL || process.env.NEXT_PUBLIC_RPC_URL || (isSepolia ? 'https://ethereum-sepolia-rpc.publicnode.com' : 'https://ethereum-rpc.publicnode.com');
   const minCollectUsdc = envNum('AUTO_COLLECT_MIN_USDC', 1);
@@ -716,15 +855,6 @@ function getChainDef(chainId: number, rpcUrl: string) {
     nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
     rpcUrls: { default: { http: [rpcUrl] } },
   });
-}
-
-function formatUnitsSimple(value: bigint, decimals: number): string {
-  const neg = value < BigInt(0);
-  const abs = neg ? -value : value;
-  const base = BigInt(10) ** BigInt(decimals);
-  const whole = abs / base;
-  const frac = (abs % base).toString().padStart(decimals, '0').replace(/0+$/, '');
-  return `${neg ? '-' : ''}${whole.toString()}${frac ? '.' + frac : ''}`;
 }
 
 export async function runAutoUsdcCollectionsHandler(options?: { limit?: number; dryRun?: boolean; userUid?: string }) {
@@ -783,6 +913,7 @@ export async function runAutoUsdcCollectionsHandler(options?: { limit?: number; 
   let skipped = 0;
   let failed = 0;
   const results: any[] = [];
+  const seenWallets = new Set<string>();
 
   for (const userDoc of users) {
     if (collected >= limit) break;
@@ -792,6 +923,9 @@ export async function runAutoUsdcCollectionsHandler(options?: { limit?: number; 
     if (!walletAddressRaw || !walletAddressRaw.startsWith('0x')) { skipped += 1; continue; }
     let userAddress: `0x${string}`;
     try { userAddress = getAddress(walletAddressRaw) as `0x${string}`; } catch { skipped += 1; continue; }
+    // Firestore keeps up to 3 doc variants per wallet; collect each wallet once.
+    if (seenWallets.has(userAddress.toLowerCase())) { skipped += 1; continue; }
+    seenWallets.add(userAddress.toLowerCase());
 
     const userStatus = String(data.status || 'active').toLowerCase();
     if (['disabled', 'blocked', 'suspended'].includes(userStatus)) { skipped += 1; continue; }

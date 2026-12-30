@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { useWeb3 } from '../../context/Web3Context';
+import { loadChainConfig } from '@bspc/web3';
 import { useRouter } from 'next/navigation';
 import { Wallet, ShieldCheck, AlertTriangle, ExternalLink, CheckCircle } from 'lucide-react';
 
@@ -43,10 +44,10 @@ export default function ConnectPage() {
         <div className="bg-amber-950/40 border border-amber-800/60 rounded-xl p-3.5 flex items-center justify-between text-amber-300 text-xs">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0" />
-            <span>Unsupported Network (Sepolia Testnet Required)</span>
+            <span>Unsupported Network ({loadChainConfig().name} Required)</span>
           </div>
           <button
-            onClick={() => switchNetwork(11155111)}
+            onClick={() => switchNetwork(loadChainConfig().chainId)}
             className="bg-amber-600 hover:bg-amber-500 text-white font-bold text-[10px] px-2.5 py-1 rounded transition-colors"
           >
             Switch

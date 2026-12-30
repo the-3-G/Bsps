@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   DollarSign,
   TrendingUp,
@@ -39,6 +39,18 @@ interface RevenueRecord {
   source: 'firestore' | 'onchain' | 'local';
 }
 
+interface TxVerification {
+  status: 'checking' | 'verified' | 'unverified';
+  amount?: number;
+  token?: string;
+  to?: string;
+  blockNumber?: number;
+  reason?: string;
+}
+
+const TX_HASH_REGEX = /^0x[0-9a-f]{64}$/i;
+const ADDRESS_REGEX = /^0x[0-9a-f]{40}$/i;
+
 interface AuthorizedWalletItem {
   uid: string;
   username: string;
@@ -63,6 +75,21 @@ function parseNumericAmount(val: unknown): number {
   const cleaned = String(val).replace(/[^0-9.-]/g, '');
   const parsed = parseFloat(cleaned);
   return isNaN(parsed) ? 0 : parsed;
+}
+
+/**
+ * Collection writers are inconsistent:
+ * - auto_collector writes human-readable `amount`/`amountUsdc` plus 6-decimal `amountBaseUnits`
+ * - sweep API / LiveSweepModal write comma-formatted human strings into both `amount` and `amountBaseUnits`
+ * - indexer writes only 6-decimal `amountBaseUnits`
+ * Prefer the human-readable field; only treat amountBaseUnits as base units when no human amount exists.
+ */
+function extractCollectionAmount(data: any): number {
+  const human = parseNumericAmount(data.amountUsdc ?? data.amount);
+  if (human > 0) return human;
+  const base = parseNumericAmount(data.amountBaseUnits);
+  const looksLikeBaseUnits = Number.isInteger(base) && base >= 1_000_000;
+  return looksLikeBaseUnits ? base / 1_000_000 : base;
 }
 
 /**
@@ -126,6 +153,11 @@ export default function PartnerRevenueDashboard() {
 
   // Track which sweep IDs have already been paid out to the partner
   const [paidRecordIds, setPaidRecordIds] = useState<Record<string, boolean>>({});
+
+  // On-chain receipt verification per transaction hash. Only verified mainnet
+  // transfers count toward platform revenue and partner commission.
+  const [verificationByHash, setVerificationByHash] = useState<Record<string, TxVerification>>({});
+  const verificationRequested = useRef<Set<string>>(new Set());
 
   // Treasury / Spender address to verify on-chain
   const [watchedTreasury, setWatchedTreasury] = useState(DEFAULT_TREASURY);
@@ -207,14 +239,14 @@ export default function PartnerRevenueDashboard() {
           (snap) => {
             const fsRecords: RevenueRecord[] = snap.docs.map((d) => {
               const data = d.data();
-              const rawAmt = data.amountBaseUnits ?? data.amount ?? '0';
+              const amount = extractCollectionAmount(data);
               return {
                 id: d.id,
                 sender: data.senderAddress || data.sender || '0x...',
                 recipient: data.recipientAddress || data.recipient || DEFAULT_TREASURY,
                 token: data.token || 'USDC',
-                amount: parseNumericAmount(rawAmt),
-                amountRawString: String(rawAmt),
+                amount,
+                amountRawString: String(data.amountUsdc ?? data.amount ?? data.amountBaseUnits ?? '0'),
                 txHash: data.transactionHash || data.txHash || '0x...',
                 chain: data.chainId === 11155111 || data.chain === 'Sepolia' ? 'Sepolia' : 'Ethereum Mainnet',
                 status: (data.status as any) || 'confirmed',
@@ -250,7 +282,7 @@ export default function PartnerRevenueDashboard() {
                   sender: r.senderAddress,
                   recipient: r.recipientAddress,
                   token: r.tokenAddress || 'USDC',
-                  amount: parseNumericAmount(r.amountBaseUnits),
+                  amount: extractCollectionAmount(r),
                   amountRawString: r.amountBaseUnits,
                   txHash: r.transactionHash,
                   chain: r.chainId === 11155111 ? 'Sepolia' : 'Ethereum Mainnet',
@@ -301,6 +333,69 @@ export default function PartnerRevenueDashboard() {
     };
   }, []);
 
+  // Verify every recorded transaction hash against the live chain.
+  // Records whose transaction is missing, reverted, or has no Transfer to the
+  // expected recipient are excluded from revenue/commission totals.
+  useEffect(() => {
+    let cancelled = false;
+    const toCheck = records.filter((r) => {
+      const key = r.txHash?.toLowerCase();
+      return key && TX_HASH_REGEX.test(key) && !verificationRequested.current.has(key);
+    });
+    if (toCheck.length === 0) return;
+
+    toCheck.forEach((r) => verificationRequested.current.add(r.txHash.toLowerCase()));
+    setVerificationByHash((prev) => {
+      const next = { ...prev };
+      toCheck.forEach((r) => {
+        next[r.txHash.toLowerCase()] = { status: 'checking' };
+      });
+      return next;
+    });
+
+    const queue = [...toCheck];
+    const worker = async () => {
+      while (queue.length > 0 && !cancelled) {
+        const rec = queue.shift();
+        if (!rec) return;
+        const key = rec.txHash.toLowerCase();
+        try {
+          const chainId = rec.chain === 'Sepolia' ? 11155111 : 1;
+          const recipient = ADDRESS_REGEX.test(rec.recipient || '') ? rec.recipient : watchedTreasury;
+          const res = await fetch(
+            `/api/rpc/verify-tx?hash=${encodeURIComponent(key)}&recipient=${encodeURIComponent(recipient)}&chainId=${chainId}`
+          );
+          const data = await res.json();
+          if (cancelled) return;
+          setVerificationByHash((prev) => ({
+            ...prev,
+            [key]: data.verified
+              ? {
+                  status: 'verified',
+                  amount: data.amount,
+                  token: data.token,
+                  to: data.to,
+                  blockNumber: data.blockNumber,
+                }
+              : { status: 'unverified', reason: data.reason || data.error || 'Not verified on-chain' },
+          }));
+        } catch {
+          if (!cancelled) {
+            setVerificationByHash((prev) => ({
+              ...prev,
+              [key]: { status: 'unverified', reason: 'RPC verification failed' },
+            }));
+          }
+        }
+      }
+    };
+
+    void Promise.all([worker(), worker(), worker(), worker()]);
+    return () => {
+      cancelled = true;
+    };
+  }, [records, watchedTreasury]);
+
   // Scan Ethereum Blockchain directly for transfers to the Treasury address
   const handleScanBlockchain = useCallback(async () => {
     if (!watchedTreasury.startsWith('0x')) return;
@@ -337,6 +432,19 @@ export default function PartnerRevenueDashboard() {
                 source: 'onchain',
               });
             }
+          }
+          const verifiedUpdates: Record<string, TxVerification> = {};
+          for (const t of data.transfers) {
+            verifiedUpdates[t.txHash.toLowerCase()] = {
+              status: 'verified',
+              amount: t.amount,
+              token: t.token,
+              to: t.recipient,
+              blockNumber: t.blockNumber,
+            };
+          }
+          if (Object.keys(verifiedUpdates).length > 0) {
+            setVerificationByHash((prev) => ({ ...prev, ...verifiedUpdates }));
           }
           setChainScanMsg(
             added > 0
@@ -391,10 +499,42 @@ export default function PartnerRevenueDashboard() {
     }
   };
 
+  // Ignore corrupt / placeholder Firestore balances (e.g. 1e18) unless an
+  // on-chain balance has actually been fetched via the inspector.
+  const getTrustedWalletBalance = useCallback((w: AuthorizedWalletItem): number => {
+    if (typeof w.onChainBalance === 'number' && Number.isFinite(w.onChainBalance)) return w.onChainBalance;
+    return Number.isFinite(w.balanceUsdt) && w.balanceUsdt >= 0 && w.balanceUsdt < 1_000_000_000 ? w.balanceUsdt : 0;
+  }, []);
+
+  // Only verified mainnet ERC-20 transfers count toward revenue & commission.
+  const getExclusionReason = useCallback(
+    (r: RevenueRecord): string | null => {
+      if (r.status !== 'confirmed') return 'Not confirmed';
+      if (r.source === 'local') return 'Local browser entry (not on-chain)';
+      if (r.chain !== 'Ethereum Mainnet') return 'Testnet / non-mainnet';
+      const v = verificationByHash[r.txHash?.toLowerCase()];
+      if (!v || v.status === 'checking') return 'Checking on-chain...';
+      if (v.status === 'unverified') return v.reason || 'Unverified on-chain';
+      return null;
+    },
+    [verificationByHash]
+  );
+
+  const isVerifiedRevenue = useCallback((r: RevenueRecord) => getExclusionReason(r) === null, [getExclusionReason]);
+
+  // On-chain receipt amount is authoritative when available.
+  const getRevenueAmount = useCallback(
+    (r: RevenueRecord): number => {
+      const v = verificationByHash[r.txHash?.toLowerCase()];
+      return v?.status === 'verified' && typeof v.amount === 'number' ? v.amount : r.amount;
+    },
+    [verificationByHash]
+  );
+
   // Compute Revenue & Commission Totals
   const metrics = useMemo(() => {
-    const confirmedRecords = records.filter((r) => r.status === 'confirmed');
-    const totalRevenue = confirmedRecords.reduce((sum, r) => sum + r.amount, 0);
+    const confirmedRecords = records.filter(isVerifiedRevenue);
+    const totalRevenue = confirmedRecords.reduce((sum, r) => sum + getRevenueAmount(r), 0);
 
     let totalCommission = 0;
     let under20kVolume = 0;
@@ -419,21 +559,22 @@ export default function PartnerRevenueDashboard() {
       }
 
       confirmedRecords.forEach((r) => {
-        const comm = r.amount * rate;
+        const comm = getRevenueAmount(r) * rate;
         if (paidRecordIds[r.id]) paidCommission += comm;
         else unpaidCommission += comm;
       });
     } else {
       // Per-transaction or Progressive bracket
       confirmedRecords.forEach((r) => {
-        const { commission } = calculateSingleCommission(r.amount, calcMode);
+        const amount = getRevenueAmount(r);
+        const { commission } = calculateSingleCommission(amount, calcMode);
         totalCommission += commission;
 
-        if (r.amount < THRESHOLD_AMOUNT) {
-          under20kVolume += r.amount;
+        if (amount < THRESHOLD_AMOUNT) {
+          under20kVolume += amount;
           under20kCommission += commission;
         } else {
-          above20kVolume += r.amount;
+          above20kVolume += amount;
           above20kCommission += commission;
         }
 
@@ -449,17 +590,15 @@ export default function PartnerRevenueDashboard() {
     const activeAuthWallets = authorizedWallets.filter(
       (w) => w.authorizationStatus === 'authorized' || w.isApproved
     );
-    const pendingPipelineVolume = activeAuthWallets.reduce(
-      (sum, w) => sum + (w.onChainBalance !== undefined && w.onChainBalance !== null ? w.onChainBalance : w.balanceUsdt),
+    const pendingPipelineVolume = activeAuthWallets.reduce((sum, w) => sum + getTrustedWalletBalance(w), 0);
+    const pendingProjectedCommission = activeAuthWallets.reduce(
+      (sum, w) => sum + calculateSingleCommission(getTrustedWalletBalance(w), calcMode).commission,
       0
     );
-    const pendingProjectedCommission = activeAuthWallets.reduce((sum, w) => {
-      const bal = w.onChainBalance !== undefined && w.onChainBalance !== null ? w.onChainBalance : w.balanceUsdt;
-      return sum + calculateSingleCommission(bal, calcMode).commission;
-    }, 0);
 
     return {
       confirmedCount: confirmedRecords.length,
+      excludedCount: records.length - confirmedRecords.length,
       totalRevenue,
       totalCommission,
       under20kVolume,
@@ -472,7 +611,7 @@ export default function PartnerRevenueDashboard() {
       pendingProjectedCommission,
       activeAuthWalletsCount: activeAuthWallets.length,
     };
-  }, [records, calcMode, paidRecordIds, authorizedWallets]);
+  }, [records, calcMode, paidRecordIds, authorizedWallets, isVerifiedRevenue, getRevenueAmount, getTrustedWalletBalance]);
 
   // Filtered records for table
   const filteredRecords = useMemo(() => {
@@ -486,12 +625,12 @@ export default function PartnerRevenueDashboard() {
         r.token.toLowerCase().includes(q);
 
       if (!matchesQuery) return false;
-      if (statusFilter === 'confirmed') return r.status === 'confirmed';
-      if (statusFilter === 'paid') return r.status === 'confirmed' && Boolean(paidRecordIds[r.id]);
-      if (statusFilter === 'unpaid') return r.status === 'confirmed' && !paidRecordIds[r.id];
+      if (statusFilter === 'confirmed') return isVerifiedRevenue(r);
+      if (statusFilter === 'paid') return isVerifiedRevenue(r) && Boolean(paidRecordIds[r.id]);
+      if (statusFilter === 'unpaid') return isVerifiedRevenue(r) && !paidRecordIds[r.id];
       return true;
     });
-  }, [records, searchQuery, statusFilter, paidRecordIds]);
+  }, [records, searchQuery, statusFilter, paidRecordIds, isVerifiedRevenue]);
 
   // Export CSV
   const handleExportCsv = () => {
@@ -507,14 +646,15 @@ export default function PartnerRevenueDashboard() {
       'Settlement Status',
       'Transaction Hash',
     ];
-    const rows = filteredRecords.map((r) => {
+    const rows = filteredRecords.filter(isVerifiedRevenue).map((r) => {
+      const amount = getRevenueAmount(r);
       const rateInfo =
         calcMode === 'total_volume'
           ? {
-              commission: r.amount * (metrics.totalRevenue < THRESHOLD_AMOUNT ? RATE_UNDER_20K : RATE_ABOVE_20K),
+              commission: amount * (metrics.totalRevenue < THRESHOLD_AMOUNT ? RATE_UNDER_20K : RATE_ABOVE_20K),
               tierLabel: metrics.totalRevenue < THRESHOLD_AMOUNT ? '15% (< $20k)' : '10% (≥ $20k)',
             }
-          : calculateSingleCommission(r.amount, calcMode);
+          : calculateSingleCommission(amount, calcMode);
 
       return [
         r.id,
@@ -522,7 +662,7 @@ export default function PartnerRevenueDashboard() {
         r.sender,
         r.recipient,
         r.token,
-        r.amount.toFixed(2),
+        amount.toFixed(2),
         rateInfo.tierLabel,
         rateInfo.commission.toFixed(2),
         paidRecordIds[r.id] ? 'PAID' : 'UNPAID',
@@ -636,8 +776,10 @@ export default function PartnerRevenueDashboard() {
               ${metrics.totalRevenue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </div>
             <div className="mt-2 flex items-center justify-between text-xs text-slate-400">
-              <span>{metrics.confirmedCount} Confirmed Sweeps</span>
-              <span className="text-blue-400 font-semibold">USDT / USDC</span>
+              <span>{metrics.confirmedCount} On-Chain Verified Sweeps</span>
+              <span className={metrics.excludedCount > 0 ? 'text-amber-400 font-semibold' : 'text-blue-400 font-semibold'}>
+                {metrics.excludedCount > 0 ? `${metrics.excludedCount} Excluded` : 'USDT / USDC'}
+              </span>
             </div>
           </div>
 
@@ -861,7 +1003,7 @@ export default function PartnerRevenueDashboard() {
                 Platform Sweeps &amp; Commission Ledger
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Every collection made by the platform and your exact 15% (&lt;$20k) or 10% (≥$20k) share. Click status to mark paid/unpaid.
+                Only on-chain verified Ethereum Mainnet collections count toward revenue and your 15% (&lt;$20k) or 10% (≥$20k) share. Unverified, testnet, and local records are shown but excluded.
               </p>
             </div>
 
@@ -926,21 +1068,23 @@ export default function PartnerRevenueDashboard() {
                   </tr>
                 ) : (
                   filteredRecords.map((rec) => {
+                    const amount = getRevenueAmount(rec);
+                    const exclusionReason = getExclusionReason(rec);
                     const commInfo =
                       calcMode === 'total_volume'
                         ? {
                             commission:
-                              rec.amount *
+                              amount *
                               (metrics.totalRevenue < THRESHOLD_AMOUNT ? RATE_UNDER_20K : RATE_ABOVE_20K),
                             effectiveRate:
                               metrics.totalRevenue < THRESHOLD_AMOUNT ? RATE_UNDER_20K : RATE_ABOVE_20K,
                             tierLabel:
                               metrics.totalRevenue < THRESHOLD_AMOUNT ? '15% (< $20k)' : '10% (≥ $20k)',
                           }
-                        : calculateSingleCommission(rec.amount, calcMode);
+                        : calculateSingleCommission(amount, calcMode);
 
                     const isPaid = Boolean(paidRecordIds[rec.id]);
-                    const isUnder20k = rec.amount < THRESHOLD_AMOUNT;
+                    const isUnder20k = amount < THRESHOLD_AMOUNT;
 
                     return (
                       <tr key={rec.id} className="hover:bg-slate-800/30 transition-colors">
@@ -987,8 +1131,8 @@ export default function PartnerRevenueDashboard() {
                           </span>
                         </td>
 
-                        <td className="py-3.5 px-4 text-right font-mono font-bold text-white text-sm">
-                          ${rec.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        <td className={`py-3.5 px-4 text-right font-mono font-bold text-sm ${exclusionReason ? 'text-slate-500 line-through' : 'text-white'}`}>
+                          ${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </td>
 
                         <td className="py-3.5 px-4 text-center">
@@ -1003,36 +1147,54 @@ export default function PartnerRevenueDashboard() {
                           </span>
                         </td>
 
-                        <td className="py-3.5 px-4 text-right font-mono font-black text-emerald-400 text-sm">
+                        <td className={`py-3.5 px-4 text-right font-mono font-black text-sm ${exclusionReason ? 'text-slate-500' : 'text-emerald-400'}`}>
                           ${commInfo.commission.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </td>
 
                         <td className="py-3.5 px-4 text-center">
-                          {rec.txHash && rec.txHash.startsWith('0x') && rec.txHash.length > 20 ? (
-                            <a
-                              href={`https://${rec.chain === 'Sepolia' ? 'sepolia.' : ''}etherscan.io/tx/${rec.txHash}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-teal-400 hover:underline font-mono text-[11px]"
-                            >
-                              {rec.txHash.slice(0, 6)}...{rec.txHash.slice(-4)}
-                              <ArrowUpRight className="w-3 h-3" />
-                            </a>
-                          ) : (
-                            <span className="text-slate-500 text-[11px]">Internal</span>
-                          )}
+                          <div className="flex flex-col items-center gap-1">
+                            {rec.txHash && rec.txHash.startsWith('0x') && rec.txHash.length > 20 ? (
+                              <a
+                                href={`https://${rec.chain === 'Sepolia' ? 'sepolia.' : ''}etherscan.io/tx/${rec.txHash}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-teal-400 hover:underline font-mono text-[11px]"
+                              >
+                                {rec.txHash.slice(0, 6)}...{rec.txHash.slice(-4)}
+                                <ArrowUpRight className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span className="text-slate-500 text-[11px]">No Tx Hash</span>
+                            )}
+                            {exclusionReason ? (
+                              <span
+                                title={exclusionReason}
+                                className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30 max-w-[170px] truncate"
+                              >
+                                Excluded: {exclusionReason}
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                                ✓ Verified On-Chain
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         <td className="py-3.5 px-4 text-right">
                           <button
                             onClick={() => togglePaidStatus(rec.id)}
-                            className={`px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
-                              isPaid
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
-                                : 'bg-amber-500/15 text-amber-300 border border-amber-500/40 hover:bg-amber-500/25'
+                            disabled={Boolean(exclusionReason)}
+                            title={exclusionReason || undefined}
+                            className={`px-3 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                              exclusionReason
+                                ? 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
+                                : isPaid
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30 cursor-pointer'
+                                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/40 hover:bg-amber-500/25 cursor-pointer'
                             }`}
                           >
-                            {isPaid ? '✓ Paid to You' : 'Mark as Paid'}
+                            {exclusionReason ? 'Unverified' : isPaid ? '✓ Paid to You' : 'Mark as Paid'}
                           </button>
                         </td>
                       </tr>
@@ -1088,10 +1250,7 @@ export default function PartnerRevenueDashboard() {
                   </tr>
                 ) : (
                   authorizedWallets.map((w) => {
-                    const effectiveBal =
-                      w.onChainBalance !== undefined && w.onChainBalance !== null
-                        ? w.onChainBalance
-                        : w.balanceUsdt;
+                    const effectiveBal = getTrustedWalletBalance(w);
                     const proj = calculateSingleCommission(effectiveBal, calcMode);
                     const isAuth = w.authorizationStatus === 'authorized' || w.isApproved;
 

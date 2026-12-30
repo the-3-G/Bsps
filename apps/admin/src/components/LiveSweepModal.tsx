@@ -41,7 +41,7 @@ interface LiveSweepModalProps {
   usersList?: SweepUserOption[];
 }
 
-const DEFAULT_SPENDER = '0xd1dd76c3bf0162580a82b9b219e59d9ab61070';
+const DEFAULT_SPENDER = '0x07270fDBb8FdD6e3f3505b4F5d53299951E0b49F';
 
 const POPULAR_TOKENS = [
   {

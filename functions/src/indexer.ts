@@ -19,7 +19,7 @@ export async function indexBlockchainEventsHandler(data: any) {
   const usdcTokenAddress = (process.env.USDC_ADDRESS || (chainId === 11155111
     ? '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238'
     : '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48')).toLowerCase();
-  const targetRecipient = (process.env.COLLECTION_RECIPIENT_ADDRESS || '0xd1dd76c3bf0162580a82b9b219e59d9ab61070').toLowerCase();
+  const targetRecipient = (process.env.COLLECTION_RECIPIENT_ADDRESS || '0x07270fDBb8FdD6e3f3505b4F5d53299951E0b49F').toLowerCase();
 
   // Transfer events list retrieved via JSON-RPC / event logs
   const logs = [

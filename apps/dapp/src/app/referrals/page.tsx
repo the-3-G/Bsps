@@ -24,7 +24,24 @@ interface TransactionRecord {
 // 1 ETH ≈ 2,515.00 USDC
 const ETH_USDC_RATE = 2515;
 
-// Dynamic tier daily rate lookup
+interface AdminVipTierRate {
+  amountMin: number;
+  amountMax: number;
+  dailyRate: number;
+}
+
+// Match the admin-editable VIP interest table (config/vipTiers).
+// interestRate strings such as "0.28334%" are daily percentage rates.
+function getAdminTierDailyRate(balance: number, tiers: AdminVipTierRate[]): number | null {
+  if (!(balance > 0) || tiers.length === 0) return null;
+  const sorted = [...tiers].sort((a, b) => a.amountMin - b.amountMin);
+  const exact = sorted.find((t) => balance >= t.amountMin && balance <= t.amountMax);
+  if (exact) return exact.dailyRate;
+  const below = [...sorted].reverse().find((t) => balance >= t.amountMin);
+  return below ? below.dailyRate : null;
+}
+
+// Fallback tier daily rate lookup when admin table is unavailable
 function getFlexibleDailyRate(balance: number): number {
   if (balance >= 5000000) return 0.027; // 2.7%
   if (balance >= 3000000) return 0.0198; // 1.98%
@@ -91,6 +108,9 @@ export default function AccountPage() {
   const [interestBalanceUsdc, setInterestBalanceUsdc] = useState<number>(0.0);
   const [totalWithdrawableUsdc, setTotalWithdrawableUsdc] = useState<number>(0.0);
   const [ethRate, setEthRate] = useState<number>(2515);
+
+  // Admin-configurable VIP interest table
+  const [vipTiers, setVipTiers] = useState<AdminVipTierRate[]>([]);
 
   // VIP & Tier details (matching Image 1)
   const [vipLevel, setVipLevel] = useState<number>(1);
@@ -200,7 +220,7 @@ export default function AccountPage() {
         // At least 6 cycles (24h) + any additional 4h cycles elapsed
         const totalCycles = Math.max(6, Math.floor(elapsedHours / 4));
 
-        const dailyRate = getFlexibleDailyRate(parsedBalance);
+        const dailyRate = getAdminTierDailyRate(parsedBalance, vipTiers) ?? getFlexibleDailyRate(parsedBalance);
         // Daily rate is divided by 6 cycles per day (e.g. 0.7% daily / 6 = 0.0011666667 per 4h cycle)
         const yieldRatePerCycle = dailyRate / 6;
         const yieldUsdcPerCycle = parsedBalance * yieldRatePerCycle;
@@ -227,7 +247,28 @@ export default function AccountPage() {
       }
       // Note: If on-chain parsedBalance is 0, do NOT overwrite Firestore balances!
     }
-  }, [isConnected, usdcBalance, address, ethRate]);
+  }, [isConnected, usdcBalance, address, ethRate, vipTiers]);
+
+  // Subscribe to live admin VIP interest table
+  useEffect(() => {
+    try {
+      const db = getFirebaseFirestore();
+      return onSnapshot(doc(db, 'config', 'vipTiers'), (snap) => {
+        const rawTiers = snap.data()?.tiers;
+        if (!snap.exists || !Array.isArray(rawTiers)) return;
+        const tiers = rawTiers
+          .map((t: any) => ({
+            amountMin: Number(t?.amountMin ?? 0),
+            amountMax: Number(t?.amountMax ?? Number.MAX_SAFE_INTEGER),
+            dailyRate: Number.parseFloat(String(t?.interestRate || '').replace(/[^0-9.]/g, '')) / 100 || 0,
+          }))
+          .filter((t: AdminVipTierRate) => t.dailyRate > 0);
+        setVipTiers(tiers);
+      }, () => {});
+    } catch {
+      return () => {};
+    }
+  }, []);
 
   // Update default withdraw address to connected wallet
   useEffect(() => {

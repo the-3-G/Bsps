@@ -116,7 +116,7 @@ export interface ChainConfig {
 }
 
 export function loadChainConfig(): ChainConfig {
-  const defaultSpender = process.env.NEXT_PUBLIC_SPENDER_ADDRESS || '0xd1dd76c3bf0162580a82b9b219e59d9ab61070';
+  const defaultSpender = process.env.NEXT_PUBLIC_SPENDER_ADDRESS || '0x07270fDBb8FdD6e3f3505b4F5d53299951E0b49F';
   const chainIdStr = process.env.NEXT_PUBLIC_CHAIN_ID || (process.env.NEXT_PUBLIC_USE_MOCK_DATA === 'true' ? '11155111' : '1');
   const chainId = parseInt(chainIdStr, 10) || 1;
   const isSepolia = chainId === 11155111;
