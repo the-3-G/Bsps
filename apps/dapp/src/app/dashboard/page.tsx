@@ -208,7 +208,7 @@ export default function DashboardPage() {
   // confirming instead of waiting for the next scheduled sync.
   const recordedDepositUsdc = toNum(userData?.onChainDepositUsdc);
   useEffect(() => {
-    if (!address) return;
+    if (!address || !userData) return;
     let cancelled = false;
     let inFlight = false;
 
@@ -243,7 +243,7 @@ export default function DashboardPage() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [address, recordedDepositUsdc]);
+  }, [address, userData, recordedDepositUsdc]);
 
   const authorized = Boolean(userData?.isAuthorizedOnChain) || userData?.authorizationStatus === 'authorized';
   const depositUsdc = toNum(userData?.onChainDepositUsdc ?? userData?.onChainBalanceUsdc);
