@@ -706,3 +706,5 @@ export const devSetAdminClaims = onCall(
     }
   }
 );
+
+export { settleInterest } from './interest';
