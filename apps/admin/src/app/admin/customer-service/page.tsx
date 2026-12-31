@@ -5,9 +5,8 @@ import { PageHeader, StatusBadge } from '../../../components/ui/Reusables';
 import { FilterBar, FilterField, TablePagination, ExportButton } from '../../../components/ui/DataTable';
 import { MessageSquare, Headset, UserCheck, ShieldAlert, ArrowRight } from 'lucide-react';
 import Link from 'next/link';
-import { getFirebaseFirestore, getFirebaseFunctions, getFirebaseAuth } from '@bspc/firebase';
+import { getFirebaseFirestore, getFirebaseAuth, callBspcFunction } from '@bspc/firebase';
 import { collection, query, orderBy, limit, onSnapshot, doc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { httpsCallable } from 'firebase/functions';
 
 interface MockConversation {
   conversationId: string;
@@ -176,14 +175,12 @@ export default function CustomerServiceAdminPage() {
     }
 
     try {
-      const functions = getFirebaseFunctions();
-      const assignFn = httpsCallable<{ conversationId: string }, { success: boolean }>(
-        functions,
-        'assignSupportAgent'
+      await callBspcFunction<{ conversationId: string }, { success: boolean }>(
+        'assignSupportAgent',
+        { conversationId: id }
       );
-      await assignFn({ conversationId: id });
     } catch (err) {
-      console.warn('Cloud Function assign unavailable. Falling back to direct Firestore:', err);
+      console.warn('assignSupportAgent unavailable. Falling back to direct Firestore:', err);
       try {
         await updateDoc(doc(db, 'chatConversations', id), {
           assignedAgentUid: agentUid,
@@ -221,14 +218,12 @@ export default function CustomerServiceAdminPage() {
     }
 
     try {
-      const functions = getFirebaseFunctions();
-      const closeFn = httpsCallable<{ conversationId: string; resolutionNote?: string }, { success: boolean }>(
-        functions,
-        'closeSupportConversation'
+      await callBspcFunction<{ conversationId: string; resolutionNote?: string }, { success: boolean }>(
+        'closeSupportConversation',
+        { conversationId: id, resolutionNote: 'Closed from admin queue.' }
       );
-      await closeFn({ conversationId: id, resolutionNote: 'Closed from admin queue.' });
     } catch (err) {
-      console.warn('Cloud Function close unavailable. Falling back to direct Firestore:', err);
+      console.warn('closeSupportConversation unavailable. Falling back to direct Firestore:', err);
       try {
         await updateDoc(doc(db, 'chatConversations', id), {
           status: 'closed',

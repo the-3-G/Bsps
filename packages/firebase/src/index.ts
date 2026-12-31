@@ -250,3 +250,57 @@ export function getFirestoreConverter<T extends object>(): FirestoreDataConverte
     },
   };
 }
+
+/**
+ * Drop-in replacement for firebase's httpsCallable().
+ *
+ * Cloud Functions cannot run on the Firebase Spark plan, so callables are
+ * served by Next.js route handlers (POST /api/<name> → functions/src/dispatch.ts).
+ * Attaches the current user's Firebase ID token when present and rejects
+ * with a Firebase-style error carrying `.code` (e.g. 'permission-denied'),
+ * matching the behaviour of the old httpsCallable() calls.
+ */
+export async function callBspcFunction<T = unknown, R = unknown>(
+  fnName: string,
+  data?: T
+): Promise<R> {
+  const auth = getFirebaseAuth();
+  let token: string | null = null;
+  if (auth.currentUser) {
+    try {
+      token = await auth.currentUser.getIdToken();
+    } catch {
+      token = null;
+    }
+  }
+
+  const res = await fetch(`/api/${fnName}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ data: data ?? {} }),
+  });
+
+  let body: any = null;
+  try {
+    body = await res.json();
+  } catch {
+    /* non-JSON response — handled below */
+  }
+
+  if (body && typeof body === 'object' && body.error) {
+    const err: any = new Error(body.error.message || `Callable "${fnName}" failed`);
+    err.code = body.error.code;
+    err.httpStatus = res.status;
+    throw err;
+  }
+  if (!res.ok) {
+    const err: any = new Error(`Callable "${fnName}" failed (HTTP ${res.status})`);
+    err.code = `functions/${res.status}`;
+    err.httpStatus = res.status;
+    throw err;
+  }
+  return (body ? body.data : undefined) as R;
+}

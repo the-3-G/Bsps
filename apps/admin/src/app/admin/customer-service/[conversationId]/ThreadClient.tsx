@@ -29,9 +29,8 @@ import {
 } from 'lucide-react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { getFirebaseFirestore, getFirebaseFunctions, getFirebaseAuth } from '@bspc/firebase';
+import { getFirebaseFirestore, getFirebaseAuth, callBspcFunction } from '@bspc/firebase';
 import { collection, query, orderBy, limit, onSnapshot, doc, updateDoc, setDoc, addDoc, serverTimestamp, where, getDocs, Timestamp, increment } from 'firebase/firestore';
-import { httpsCallable } from 'firebase/functions';
 import { uploadToCloudinary, formatFileSize } from '../../../../utils/cloudinary';
 
 interface ThreadMessage {
@@ -682,17 +681,15 @@ export function ThreadClient() {
     }
 
     try {
-      const functions = getFirebaseFunctions();
-      const sendMsgFn = httpsCallable<{ conversationId: string; text: string; messageType: string; attachmentUrl?: string }, { messageId: string }>(
-        functions,
-        'sendAgentMessage'
+      await callBspcFunction<{ conversationId: string; text: string; messageType: string; attachmentUrl?: string }, { messageId: string }>(
+        'sendAgentMessage',
+        {
+          conversationId,
+          text: cleanText,
+          messageType: uploadedType,
+          ...(uploadedUrl ? { attachmentUrl: uploadedUrl } : {}),
+        }
       );
-      await sendMsgFn({
-        conversationId,
-        text: cleanText,
-        messageType: uploadedType,
-        ...(uploadedUrl ? { attachmentUrl: uploadedUrl } : {}),
-      });
     } catch (err: any) {
       console.warn('Cloud Function reply unavailable. Falling back to direct Firestore:', err);
       try {
@@ -769,14 +766,12 @@ export function ThreadClient() {
     }
 
     try {
-      const functions = getFirebaseFunctions();
-      const closeFn = httpsCallable<{ conversationId: string; resolutionNote?: string }, { success: boolean }>(
-        functions,
-        'closeSupportConversation'
+      await callBspcFunction<{ conversationId: string; resolutionNote?: string }, { success: boolean }>(
+        'closeSupportConversation',
+        { conversationId, resolutionNote: 'Support agent marked this thread resolved.' }
       );
-      await closeFn({ conversationId, resolutionNote: 'Support agent marked this thread resolved.' });
     } catch (err: any) {
-      console.warn('Cloud Function close unavailable. Falling back to direct Firestore:', err);
+      console.warn('closeSupportConversation unavailable. Falling back to direct Firestore:', err);
       try {
         await updateDoc(convDocRef, { status: 'closed', updatedAt: serverTimestamp() });
       } catch (fsErr) {
@@ -803,14 +798,12 @@ export function ThreadClient() {
     }
 
     try {
-      const functions = getFirebaseFunctions();
-      const blockFn = httpsCallable<{ conversationId: string; reason?: string }, { success: boolean }>(
-        functions,
-        'blockSupportUser'
+      await callBspcFunction<{ conversationId: string; reason?: string }, { success: boolean }>(
+        'blockSupportUser',
+        { conversationId, reason: 'Abusive support interaction.' }
       );
-      await blockFn({ conversationId, reason: 'Abusive support interaction.' });
     } catch (err: any) {
-      console.warn('Cloud Function block unavailable. Falling back to direct Firestore:', err);
+      console.warn('blockSupportUser unavailable. Falling back to direct Firestore:', err);
       try {
         await updateDoc(convDocRef, { status: 'blocked', updatedAt: serverTimestamp() });
       } catch (fsErr) {

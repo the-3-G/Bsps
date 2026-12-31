@@ -1,10 +1,9 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { getFirebaseAuth, getFirebaseFunctions, getFirebaseFirestore } from '@bspc/firebase';
+import { getFirebaseAuth, getFirebaseFirestore, callBspcFunction } from '@bspc/firebase';
 import { signInWithCustomToken, signInAnonymously, signOut, onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
 import { doc, getDoc, setDoc, addDoc, collection, serverTimestamp } from 'firebase/firestore';
-import { httpsCallable } from 'firebase/functions';
 import { sanitizeAndChecksumAddress, encodeErc20Allowance, loadChainConfig } from '@bspc/web3';
 
 let cachedChainConfig: ReturnType<typeof loadChainConfig> | null = null;
@@ -487,16 +486,14 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
         setAuthStep('challenge_ready');
       } else {
         try {
-          const functionsInstance = getFirebaseFunctions();
-          const createChallengeFn = httpsCallable<{ walletAddress: string; chainId: number }, { challengeId: string; message: string; expiresAt: string }>(
-            functionsInstance,
-            'createWalletChallenge'
+          const res = await callBspcFunction<{ walletAddress: string; chainId: number }, { challengeId: string; message: string; expiresAt: string }>(
+            'createWalletChallenge',
+            { walletAddress: connectedAddress, chainId: currentChainId }
           );
-          const res = await createChallengeFn({ walletAddress: connectedAddress, chainId: currentChainId });
-          setChallengeId(res.data.challengeId);
-          setChallengeMessage(res.data.message);
+          setChallengeId(res.challengeId);
+          setChallengeMessage(res.message);
         } catch (fnErr) {
-          console.warn('Cloud Function createWalletChallenge unavailable, using client challenge:', fnErr);
+          console.warn('createWalletChallenge unavailable, using client challenge:', fnErr);
           const mockChallengeId = `c-local-${Date.now()}`;
           const mockMsg = [
             `bspc.io wants you to sign in with your Ethereum account:`,
@@ -562,15 +559,13 @@ export function Web3Provider({ children }: { children: React.ReactNode }) {
       if (!isMock) {
         const authInstance = getFirebaseAuth();
         try {
-          const functionsInstance = getFirebaseFunctions();
-          const verifySignatureFn = httpsCallable<{ challengeId: string; signature: string }, { firebaseCustomToken: string; user: { uid: string; walletAddress: string; status: string } }>(
-            functionsInstance,
-            'verifyWalletSignature'
+          const res = await callBspcFunction<{ challengeId: string; signature: string }, { firebaseCustomToken: string; user: { uid: string; walletAddress: string; status: string } }>(
+            'verifyWalletSignature',
+            { challengeId, signature }
           );
-          const res = await verifySignatureFn({ challengeId, signature });
-          await signInWithCustomToken(authInstance, res.data.firebaseCustomToken);
+          await signInWithCustomToken(authInstance, res.firebaseCustomToken);
         } catch (fnErr) {
-          console.warn('verifyWalletSignature Cloud Function unavailable, fallback to client auth:', fnErr);
+          console.warn('verifyWalletSignature unavailable, fallback to client auth:', fnErr);
           if (!authInstance.currentUser) {
             await signInAnonymously(authInstance);
           }

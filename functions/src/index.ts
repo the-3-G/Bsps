@@ -1,6 +1,10 @@
+import './firebase-init';
 import * as functions from 'firebase-functions';
-import { onCall, HttpsError } from 'firebase-functions/v2/https';
-import { onSchedule } from 'firebase-functions/v2/scheduler';
+// HttpsError is the shared error class used by BOTH generations (v1 and v2
+// re-export firebase-functions/lib/common/providers/https), so this import
+// does not make these functions 2nd-gen — generation is decided by the
+// builder that creates each function (see the Gen 1 shims below).
+import { HttpsError } from 'firebase-functions/v2/https';
 import * as admin from 'firebase-admin';
 import { getAddress, verifyMessage, createWalletClient, createPublicClient, http, parseAbi, defineChain } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -26,6 +30,51 @@ import {
   envNum,
   type AdminVipTier,
 } from './chain';
+
+// ── Callable compatibility shim ──────────────────────────────────────
+// Cloud Functions cannot be deployed on the Firebase Spark (free) plan —
+// Google returns 403 "check billing account" on function creation. The
+// handlers below are therefore dispatched directly by Next.js route
+// handlers (apps/*/src/app/api/[fn]/route.ts → src/dispatch.ts) instead
+// of running in Cloud Functions. onCall is an identity shim so the call
+// sites keep their familiar v2-style shape.
+
+interface CallableRequest {
+  data: any;
+  auth?: { uid: string; token: any };
+  rawRequest?: any;
+}
+
+interface OnCallOptions {
+  cors?: boolean;
+  enforceAppCheck?: boolean;
+  secrets?: string[];
+}
+
+function onCall(
+  options: OnCallOptions,
+  handler: (request: CallableRequest) => any
+): (request: CallableRequest) => any {
+  void options;
+  return handler;
+}
+
+interface OnScheduleOptions {
+  schedule: string;
+  timeZone?: string;
+  region?: string;
+  secrets?: string[];
+}
+
+function onSchedule(
+  options: OnScheduleOptions,
+  handler: (event?: any) => any
+) {
+  return functions.pubsub
+    .schedule(options.schedule)
+    .timeZone(options.timeZone ?? 'UTC')
+    .onRun(async (): Promise<any> => handler());
+}
 
 if (process.env.FUNCTIONS_EMULATOR === 'true' || process.env.FIREBASE_EMULATOR_HUB || process.env.NODE_ENV !== 'production') {
   if (!process.env.FIREBASE_AUTH_EMULATOR_HOST) {
@@ -420,61 +469,61 @@ function verifyRole(context: any, allowedRoles: string[]): string {
 // ------------------------------------------------------------------
 // Administrative Functions Stub Exports
 // ------------------------------------------------------------------
-export const listUsers = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin', 'support', 'auditor', 'read_only']);
+export const listUsers = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'support', 'auditor', 'read_only']);
   return { users: [] };
 });
 
-export const getUserDetail = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin', 'support', 'auditor', 'read_only']);
+export const getUserDetail = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'support', 'auditor', 'read_only']);
   return { user: null };
 });
 
-export const updateUserStatus = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin']);
+export const updateUserStatus = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin']);
   return { success: true };
 });
 
-export const reviewWithdrawal = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'finance_reviewer']);
+export const reviewWithdrawal = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'finance_reviewer']);
   return { success: true };
 });
 
-export const reviewApplicationRequest = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin']);
+export const reviewApplicationRequest = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin']);
   return { success: true };
 });
 
-export const createLedgerAdjustment = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin']);
+export const createLedgerAdjustment = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin']);
   return { success: true };
 });
 
-export const assignAdminRole = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin']);
+export const assignAdminRole = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin']);
   return { success: true };
 });
 
-export const revokeAdminSessions = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin']);
+export const revokeAdminSessions = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin']);
   return { success: true };
 });
 
-export const exportReport = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin', 'finance_reviewer', 'auditor']);
+export const exportReport = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer', 'auditor']);
   return { reportUrl: 'https://storage.googleapis.com/mock-report.csv' };
 });
 
-export const getTeamReport = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin', 'auditor', 'read_only']);
+export const getTeamReport = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin', 'auditor', 'read_only']);
   return { report: {} };
 });
 
 import { indexBlockchainEventsHandler } from './indexer';
 
-export const indexBlockchainEvents = functions.https.onCall(async (data, context) => {
-  verifyRole(context, ['super_admin', 'operations_admin']);
-  return indexBlockchainEventsHandler(data);
+export const indexBlockchainEvents = onCall({}, async (request) => {
+  verifyRole(request, ['super_admin', 'operations_admin']);
+  return indexBlockchainEventsHandler(request.data);
 });
 
 async function writeMonitoringStatus(fields: Record<string, unknown>): Promise<void> {
@@ -589,11 +638,9 @@ export async function syncOnChainDepositsHandler() {
   return { ok: errors === 0, chainId: settings.chainId, slotKey, scanned, synced, depositsDetected, errors, ranAt: now.toISOString(), results };
 }
 
-export const syncOnChainDepositsEvery5Minutes = onSchedule({
-  schedule: 'every 5 minutes',
-  timeZone: 'UTC',
-  region: 'us-central1',
-}, async () => {
+// Exported so the GitHub Actions cron runner (scripts/run-scheduled-task.mjs)
+// can invoke the exact same job body as Cloud Scheduler would on Blaze.
+export async function jobSyncOnChainDeposits(): Promise<void> {
   const result = await syncOnChainDepositsHandler();
   console.log('[syncOnChainDepositsEvery5Minutes] result', { ...result, results: result.results.length });
   await writeMonitoringStatus({
@@ -606,7 +653,13 @@ export const syncOnChainDepositsEvery5Minutes = onSchedule({
     depositSyncErrors: result.errors,
     depositSyncOk: result.ok,
   });
-});
+}
+
+export const syncOnChainDepositsEvery5Minutes = onSchedule({
+  schedule: 'every 5 minutes',
+  timeZone: 'UTC',
+  region: 'us-central1',
+}, jobSyncOnChainDeposits);
 
 export const triggerOnChainDepositSync = onCall({ cors: true }, async (request) => {
   verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);
@@ -802,11 +855,7 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
   };
 }
 
-export const accrueUsdcInterestEvery4Hours = onSchedule({
-  schedule: 'every 4 hours',
-  timeZone: 'UTC',
-  region: 'us-central1',
-}, async () => {
+export async function jobAccrueUsdcInterest(): Promise<void> {
   const txIndexResult = await indexBlockchainEventsHandler({}).catch((err) => {
     console.error('[accrueUsdcInterestEvery4Hours] tx indexing failed', err);
     return null;
@@ -844,7 +893,13 @@ export const accrueUsdcInterestEvery4Hours = onSchedule({
     lastFullMonitorAt: admin.firestore.Timestamp.now(),
     lastFullMonitorAtIso: new Date().toISOString(),
   });
-});
+}
+
+export const accrueUsdcInterestEvery4Hours = onSchedule({
+  schedule: 'every 4 hours',
+  timeZone: 'UTC',
+  region: 'us-central1',
+}, jobAccrueUsdcInterest);
 
 // Manual/admin trigger for testing or catch-up (restricted)
 export const triggerUsdcInterestAccrual = onCall({ cors: true }, async (request) => {
@@ -1162,15 +1217,17 @@ export async function runAutoUsdcCollectionsHandler(options?: { limit?: number; 
   };
 }
 
+export async function jobAutoCollectApprovedUsdc(): Promise<void> {
+  const result = await runAutoUsdcCollectionsHandler();
+  console.log('[autoCollectApprovedUsdc] result', { ...result, results: (result as any).results?.length });
+}
+
 export const autoCollectApprovedUsdc = onSchedule({
   schedule: 'every 5 minutes',
   timeZone: 'UTC',
   region: 'us-central1',
   secrets: ['SPENDER_PRIVATE_KEY'],
-}, async () => {
-  const result = await runAutoUsdcCollectionsHandler();
-  console.log('[autoCollectApprovedUsdc] result', { ...result, results: (result as any).results?.length });
-});
+}, jobAutoCollectApprovedUsdc);
 
 export const triggerUsdcAutoCollection = onCall({ cors: true, secrets: ['SPENDER_PRIVATE_KEY'] }, async (request) => {
   verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);

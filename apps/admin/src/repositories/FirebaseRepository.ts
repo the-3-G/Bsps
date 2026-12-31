@@ -8,24 +8,21 @@ import {
   ILoginEventRepository,
   DbLoginEvent,
 } from '@bspc/types';
-import { getFirebaseFirestore, getFirebaseFunctions } from '@bspc/firebase';
+import { getFirebaseFirestore, callBspcFunction } from '@bspc/firebase';
 import { collection, doc, getDocs, getDoc, query, limit, QueryDocumentSnapshot } from 'firebase/firestore';
-import { httpsCallable } from 'firebase/functions';
 
 async function callCallableWithTimeout<T, R>(fnName: string, data?: T, timeoutMs = 3000): Promise<R> {
   const isSparkUat = process.env.NEXT_PUBLIC_SPARK_UAT_MODE === 'true';
   if (isSparkUat) {
-    throw new Error(`Spark UAT Mode active - bypassing Cloud Function ${fnName}`);
+    throw new Error(`Spark UAT Mode active - bypassing callable ${fnName}`);
   }
-  const functions = getFirebaseFunctions();
-  const callable = httpsCallable<T, R>(functions, fnName);
 
   const timeoutPromise = new Promise<never>((_, reject) =>
-    setTimeout(() => reject(new Error(`Cloud Function ${fnName} timed out after ${timeoutMs}ms`)), timeoutMs)
+    setTimeout(() => reject(new Error(`Callable ${fnName} timed out after ${timeoutMs}ms`)), timeoutMs)
   );
 
-  const res = await Promise.race([callable(data), timeoutPromise]);
-  return res.data;
+  const res = await Promise.race([callBspcFunction<T, R>(fnName, data), timeoutPromise]);
+  return res;
 }
 
 function isHiddenUser(user: any): boolean {

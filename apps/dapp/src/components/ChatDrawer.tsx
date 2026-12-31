@@ -18,13 +18,12 @@ import {
   ExternalLink,
   Clipboard,
 } from 'lucide-react';
-import { getFirebaseAuth, getFirebaseFirestore, getFirebaseFunctions } from '@bspc/firebase';
+import { getFirebaseAuth, getFirebaseFirestore, callBspcFunction } from '@bspc/firebase';
 import { signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import { collection, query, orderBy, limit, onSnapshot, doc, getDoc, updateDoc, addDoc, setDoc, serverTimestamp, increment } from 'firebase/firestore';
 import { useWeb3 } from '../context/Web3Context';
 import { uploadToCloudinary, formatFileSize } from '../utils/cloudinary';
 
-import { httpsCallable } from 'firebase/functions';
 
 interface ChatMessage {
   id: string;
@@ -323,7 +322,6 @@ export function ChatDrawer({ isOpen, onClose, initialSource = 'general_support' 
   const initSession = async () => {
     const auth = getFirebaseAuth();
     const db = getFirebaseFirestore();
-    const functions = getFirebaseFunctions();
 
     setIsCreating(true);
     setErrorMessage(null);

@@ -19,6 +19,7 @@
     "@bspc/firebase": "workspace:*",
     "@bspc/web3": "workspace:*",
     "@bspc/ui": "workspace:*",
+    "functions": "workspace:*",
     "firebase": "^10.14.1"
   },
   "devDependencies": {

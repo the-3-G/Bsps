@@ -2,25 +2,25 @@
   "name": "functions",
   "scripts": {
     "lint": "echo 'Skipping lint'",
-    "build": "tsc",
+    "build": "tsc --noEmit && esbuild src/dispatch.ts --bundle --platform=node --target=es2022 --format=cjs --sourcemap --external:firebase-functions --external:firebase-functions/* --external:firebase-admin --external:firebase-admin/* --outfile=lib/index.js",
     "serve": "npm run build && firebase emulators:start --only functions",
     "shell": "npm run build && firebase functions:shell",
     "start": "npm run shell",
     "deploy": "firebase deploy --only functions"
   },
   "engines": {
-    "node": ">=18"
+    "node": "24"
   },
-  "main": "lib/index.js",
+  "main": "src/dispatch.ts",
+  "types": "src/dispatch.ts",
   "dependencies": {
-    "@bspc/validation": "workspace:*",
-    "@bspc/web3": "workspace:*",
     "firebase-admin": "^11.8.0",
     "firebase-functions": "^4.3.1",
     "viem": "^2.19.4",
     "zod": "^3.22.4"
   },
   "devDependencies": {
+    "esbuild": "^0.25.0",
     "typescript": "^5.0.4"
   },
   "private": true

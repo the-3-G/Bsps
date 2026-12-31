@@ -7,7 +7,12 @@
     "sourceMap": true,
     "strict": true,
     "skipLibCheck": true,
-    "target": "es2022"
+    "target": "es2022",
+    "baseUrl": ".",
+    "paths": {
+      "@bspc/validation": ["../packages/validation/src/index.ts"],
+      "@bspc/web3": ["../packages/web3/src/index.ts"]
+    }
   },
   "compileOnSave": true,
   "include": ["src"]
