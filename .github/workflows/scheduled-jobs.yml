@@ -16,11 +16,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Build functions bundle
-        run: npm --prefix functions ci --no-audit --no-fund && npm --prefix functions run build
+        run: pnpm install --frozen-lockfile --filter functions... && pnpm --filter functions build
       - name: Write service account key
         run: printf '%s' "${{ secrets.FIREBASE_ADMIN_SA_KEY }}" > "$RUNNER_TEMP/sa.json"
       - name: Sync on-chain deposits
@@ -49,11 +52,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Build functions bundle
-        run: npm --prefix functions ci --no-audit --no-fund && npm --prefix functions run build
+        run: pnpm install --frozen-lockfile --filter functions... && pnpm --filter functions build
       - name: Write service account key
         run: printf '%s' "${{ secrets.FIREBASE_ADMIN_SA_KEY }}" > "$RUNNER_TEMP/sa.json"
       - name: Index + accrue interest
