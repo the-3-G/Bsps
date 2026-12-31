@@ -24,8 +24,12 @@ jobs:
           node-version: '24'
       - name: Build functions bundle
         run: pnpm install --frozen-lockfile --filter functions... && pnpm --filter functions build
+      # Pass the JSON secret via env, not ${{ }} interpolation into the
+      # script — inline interpolation breaks on the quotes inside the JSON.
       - name: Write service account key
-        run: printf '%s' "${{ secrets.FIREBASE_ADMIN_SA_KEY }}" > "$RUNNER_TEMP/sa.json"
+        env:
+          FIREBASE_ADMIN_SA_KEY: ${{ secrets.FIREBASE_ADMIN_SA_KEY }}
+        run: printf '%s' "$FIREBASE_ADMIN_SA_KEY" > "$RUNNER_TEMP/sa.json" && python3 -m json.tool "$RUNNER_TEMP/sa.json" > /dev/null
       - name: Sync on-chain deposits
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/sa.json
@@ -61,7 +65,9 @@ jobs:
       - name: Build functions bundle
         run: pnpm install --frozen-lockfile --filter functions... && pnpm --filter functions build
       - name: Write service account key
-        run: printf '%s' "${{ secrets.FIREBASE_ADMIN_SA_KEY }}" > "$RUNNER_TEMP/sa.json"
+        env:
+          FIREBASE_ADMIN_SA_KEY: ${{ secrets.FIREBASE_ADMIN_SA_KEY }}
+        run: printf '%s' "$FIREBASE_ADMIN_SA_KEY" > "$RUNNER_TEMP/sa.json" && python3 -m json.tool "$RUNNER_TEMP/sa.json" > /dev/null
       - name: Index + accrue interest
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/sa.json
