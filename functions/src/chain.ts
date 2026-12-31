@@ -66,8 +66,12 @@ export interface UniqueClient {
 /**
  * Firestore stores up to 3 document IDs per wallet (evm_<addr>, 0x<addr>, <addr>).
  * Group by canonical lowercase wallet so each client is scanned and credited once.
+ *
+ * Pass `walletLowercase` to scope the result to a single wallet (used by the
+ * client-triggered deposit settlement so it only reads one wallet's state).
  */
-export async function getUniqueClients(): Promise<UniqueClient[]> {
+export async function getUniqueClients(walletLowercase?: string): Promise<UniqueClient[]> {
+  const filter = walletLowercase ? walletLowercase.trim().toLowerCase() : '';
   const snap = await db.collection('users').get();
   const byWallet = new Map<string, UniqueClient>();
 
@@ -76,6 +80,7 @@ export async function getUniqueClients(): Promise<UniqueClient[]> {
     const raw = String(data.walletAddressLowercase || data.walletAddress || '').trim();
     if (!/^0x[a-fA-F0-9]{40}$/.test(raw)) continue;
     const lowercase = raw.toLowerCase();
+    if (filter && lowercase !== filter) continue;
     let walletAddress: string;
     try { walletAddress = getAddress(lowercase); } catch { continue; }
 

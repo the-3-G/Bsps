@@ -555,16 +555,17 @@ function getFiveMinuteSlot(date = new Date()): string {
   return `${y}-${m}-${d}-${h}${min}`;
 }
 
-export async function syncOnChainDepositsHandler() {
+export async function syncOnChainDepositsHandler(walletLowercase?: string) {
   const now = new Date();
   const slotKey = getFiveMinuteSlot(now);
   const settings = getChainSettings();
   const publicClient = createChainPublicClient(settings);
-  const clients = await getUniqueClients();
+  const clients = await getUniqueClients(walletLowercase);
 
   let scanned = 0;
   let synced = 0;
   let depositsDetected = 0;
+  let interestSettledOnDeposit = 0;
   let errors = 0;
   const results: any[] = [];
 
@@ -602,6 +603,27 @@ export async function syncOnChainDepositsHandler() {
         update.walletBalanceSource = 'onchain';
       }
 
+      if (delta > 0) {
+        // Pro-rated instant settlement: credit everything the OLD balance has
+        // earned so far BEFORE the new deposit is written, so the deposit
+        // starts earning from this exact moment. This intentionally runs
+        // outside a try/catch — if it fails, the whole client is skipped
+        // (outer catch) and retried on the next sync, because writing the
+        // deposit without settling would over-credit the elapsed window at
+        // the new principal.
+        const settleTiers = await loadAdminVipTiers();
+        const settleResult = await settleUsdcInterestForUser(client.primary.ref, {
+          source: 'deposit_settlement',
+          adminTiers: settleTiers,
+        });
+        interestSettledOnDeposit += 1;
+        console.log('[syncOnChainDeposits] deposit interest settled', {
+          wallet: client.walletAddress,
+          reason: settleResult.reason,
+          interestUsdc: settleResult.interestUsdc,
+        });
+      }
+
       for (const doc of client.docs) {
         await doc.ref.set(update, { merge: true });
       }
@@ -635,7 +657,7 @@ export async function syncOnChainDepositsHandler() {
     }
   }
 
-  return { ok: errors === 0, chainId: settings.chainId, slotKey, scanned, synced, depositsDetected, errors, ranAt: now.toISOString(), results };
+  return { ok: errors === 0, chainId: settings.chainId, slotKey, scanned, synced, depositsDetected, interestSettledOnDeposit, errors, ranAt: now.toISOString(), results };
 }
 
 // Exported so the GitHub Actions cron runner (scripts/run-scheduled-task.mjs)
@@ -650,6 +672,7 @@ export async function jobSyncOnChainDeposits(): Promise<void> {
     depositSyncScanned: result.scanned,
     depositSyncSynced: result.synced,
     depositSyncDepositsDetected: result.depositsDetected,
+    depositSyncInterestSettled: result.interestSettledOnDeposit,
     depositSyncErrors: result.errors,
     depositSyncOk: result.ok,
   });
@@ -707,14 +730,179 @@ function getFourHourSlot(date = new Date()) {
   return { slotKey, slotIndex, slotStartUtc, nextSlotStartUtc, dayKey: `${y}-${m}-${d}` };
 }
 
+// ------------------------------------------------------------------
+// Pro-rated instant interest settlement
+//
+// Interest accrues continuously: principal × dailyRate × elapsed / 1 day.
+// `users.lastInterestAccrualAt` is the settlement anchor: each settlement
+// credits everything elapsed since the previous anchor and moves the anchor
+// forward in the SAME Firestore transaction, so concurrent settlements are
+// safe — Firestore aborts/retries a transaction whose user doc changed, and
+// the retry sees the fresh anchor (elapsed ≈ 0) instead of double-crediting.
+//
+// Settlement triggers:
+//   - deposit detected by the 5-minute sync        source: deposit_settlement
+//   - scheduled 4-hour pass (safety net)           source: scheduled_4h_accrual
+//   - dapp callable when the app sees a deposit    source: client_settlement
+//
+// The 4-hour slot key is kept as a cosmetic label for the UI/audit trail;
+// credit amounts no longer depend on slot boundaries.
+// ------------------------------------------------------------------
+
+const MAX_SETTLE_ELAPSED_MS = 7 * 24 * 60 * 60 * 1000; // never back-fill more than 7 days
+
+interface SettleResult {
+  settled: boolean;
+  interestUsdc: number;
+  reason: string;
+}
+
+async function settleUsdcInterestForUser(
+  userRef: FirebaseFirestore.DocumentReference,
+  opts: {
+    source: string;
+    adminTiers: AdminVipTier[];
+    /** Skip (without writing) when less than this has elapsed — anti-spam floor for client calls. */
+    minElapsedMs?: number;
+    /** Cosmetic record label; defaults to the current 4-hour slot. */
+    slotKey?: string;
+  }
+): Promise<SettleResult> {
+  const now = new Date();
+  const slot = getFourHourSlot(now);
+  const slotKey = opts.slotKey || slot.slotKey;
+  const dayKey = slot.dayKey;
+  const minElapsedMs = opts.minElapsedMs ?? 0;
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(userRef);
+    if (!snap.exists) return { settled: false, interestUsdc: 0, reason: 'missing-user' };
+    const fresh: FirebaseFirestore.DocumentData = snap.data() || {};
+    const nowTs = admin.firestore.Timestamp.now();
+
+    const anchorMs = Number(fresh.lastInterestAccrualAt?.toMillis?.() ?? 0);
+    if (!(anchorMs > 0)) {
+      // First settlement ever: initialize the anchor WITHOUT back-crediting.
+      // The deposit hook settles before writing a new deposit, so a first
+      // depositor's interest starts exactly at deposit time.
+      tx.set(userRef, { lastInterestAccrualAt: nowTs, updatedAt: nowTs }, { merge: true });
+      return { settled: false, interestUsdc: 0, reason: 'anchor-initialized' };
+    }
+
+    const elapsedMs = Math.min(Math.max(now.getTime() - anchorMs, 0), MAX_SETTLE_ELAPSED_MS);
+    if (elapsedMs < minElapsedMs) {
+      return { settled: false, interestUsdc: 0, reason: 'min-elapsed' };
+    }
+
+    const status = String(fresh.status || 'active').toLowerCase();
+    const inactive = status === 'disabled' || status === 'suspended' || status === 'blocked';
+
+    // Principal basis: only the canonical on-chain USDC deposit reading.
+    // Manual/admin balance overrides never affect interest accrual.
+    const principalUsdc = Math.max(
+      0,
+      parseUsdcAmount(fresh.onChainDepositUsdc ?? fresh.onChainBalanceUsdc)
+    );
+
+    const dailyRate = inactive || !(principalUsdc > 0)
+      ? 0
+      : getAdminTierDailyRate(principalUsdc, opts.adminTiers) ?? getFlexibleDailyRateUsdc(principalUsdc);
+
+    // Continuous accrual for the elapsed window.
+    const interestUsdc = dailyRate > 0
+      ? Number((principalUsdc * dailyRate * (elapsedMs / 86_400_000)).toFixed(8))
+      : 0;
+
+    if (interestUsdc > 0) {
+      const prevInterest = Math.max(0, parseUsdcAmount(fresh.interestBalanceUsdc), parseUsdcAmount(fresh.withdrawableInterestUsdc));
+      const prevTotalEarned = Math.max(0, parseUsdcAmount(fresh.totalEarnedUsdc));
+      const prevTodayEarned = Math.max(0, parseUsdcAmount(fresh.todayEarnedUsdc));
+      const prevDayKey = String(fresh.interestDayKey || '');
+      const todayBase = prevDayKey === dayKey ? prevTodayEarned : 0;
+
+      const nextInterest = Number((prevInterest + interestUsdc).toFixed(8));
+      const nextTotalEarned = Number((prevTotalEarned + interestUsdc).toFixed(8));
+      const nextTodayEarned = Number((todayBase + interestUsdc).toFixed(8));
+
+      const accrualId = `${userRef.id}_${now.getTime()}`;
+      const record = {
+        id: accrualId,
+        type: 'interest',
+        time: now.toString(),
+        timestamp: now.getTime(),
+        quantity: `+${interestUsdc.toFixed(6)} USDC`,
+        status: 'Success',
+        slotKey,
+        source: opts.source,
+      };
+
+      tx.set(db.collection('interestAccruals').doc(accrualId), {
+        accrualId,
+        userUid: userRef.id,
+        walletAddress: fresh.walletAddress || null,
+        walletAddressLowercase: fresh.walletAddressLowercase || null,
+        principalUsdc,
+        dailyRate,
+        cycleRate: dailyRate,
+        interestUsdc,
+        elapsedMs,
+        slotKey,
+        slotIndex: slot.slotIndex,
+        dayKey,
+        status: 'credited',
+        rateSource: opts.adminTiers.length > 0 ? 'admin_vip_tiers' : 'default_daily_ladder',
+        source: opts.source,
+        createdAt: nowTs,
+        createdAtIso: now.toISOString(),
+      });
+
+      // Explicit capped array write (not arrayUnion) so the record trail on
+      // the user doc can never grow past the Firestore 1MB document limit.
+      const prevRecords = Array.isArray(fresh.interestRecords) ? fresh.interestRecords : [];
+      const nextRecords = [...prevRecords, record].slice(-200);
+
+      tx.set(userRef, {
+        interestBalanceUsdc: nextInterest,
+        withdrawableInterestUsdc: nextInterest,
+        totalEarnedUsdc: nextTotalEarned,
+        todayEarnedUsdc: nextTodayEarned,
+        interestDayKey: dayKey,
+        lastInterestAccrualAt: nowTs,
+        lastInterestAccrualSlot: slotKey,
+        lastInterestAmountUsdc: interestUsdc,
+        interestAccrualCount: admin.firestore.FieldValue.increment(1),
+        updatedAt: nowTs,
+        interestRecords: nextRecords,
+      }, { merge: true });
+
+      return { settled: true, interestUsdc, reason: 'credited' };
+    }
+
+    // Nothing credited. Move the anchor only when this window can never
+    // accrue anything (no principal / inactive / zero rate) so a later
+    // deposit doesn't bank the idle time; otherwise keep the old anchor so
+    // sub-cent amounts accumulate instead of being rounded away each pass.
+    if (inactive || !(principalUsdc > 0) || !(dailyRate > 0)) {
+      tx.set(userRef, { lastInterestAccrualAt: nowTs, updatedAt: nowTs }, { merge: true });
+      return {
+        settled: false,
+        interestUsdc: 0,
+        reason: inactive ? 'inactive' : !(principalUsdc > 0) ? 'no-principal' : 'zero-rate',
+      };
+    }
+    return { settled: false, interestUsdc: 0, reason: 'below-rounding' };
+  });
+}
+
 export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string) {
   const now = new Date();
   const slot = getFourHourSlot(now);
   const slotKey = requestedSlotKey || slot.slotKey;
-  const slotIndex = slot.slotIndex;
   const dayKey = slot.dayKey;
 
-  // Always base interest on fresh on-chain USDC deposit readings.
+  // Always base interest on fresh on-chain USDC deposit readings. The deposit
+  // sync itself settles interest on any deposit it detects, so depositors are
+  // already up to date before this pass starts.
   const depositSync = await syncOnChainDepositsHandler();
   const adminTiers: AdminVipTier[] = await loadAdminVipTiers();
   const rateSource = adminTiers.length > 0 ? 'admin_vip_tiers' : 'default_daily_ladder';
@@ -726,115 +914,18 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
   let errors = 0;
 
   for (const client of clients) {
-    const userDoc = client.primary;
     processed += 1;
     try {
-      const data = client.data;
-      const status = String(data.status || 'active').toLowerCase();
-      if (status === 'disabled' || status === 'suspended' || status === 'blocked') {
-        skipped += 1;
-        continue;
-      }
-
-      // Principal basis: only the canonical on-chain USDC deposit reading.
-      // Manual/admin balance overrides never affect interest accrual.
-      const principalUsdc = Math.max(
-        0,
-        parseUsdcAmount(data.onChainDepositUsdc ?? data.onChainBalanceUsdc)
-      );
-
-      if (!(principalUsdc > 0)) {
-        skipped += 1;
-        continue;
-      }
-
-      // Admin VIP tier table is authoritative when configured; fall back to legacy ladder.
-      const dailyRate = getAdminTierDailyRate(principalUsdc, adminTiers) ?? getFlexibleDailyRateUsdc(principalUsdc);
-      if (!(dailyRate > 0)) {
-        skipped += 1;
-        continue;
-      }
-
-      // 4-hour cycle rate = daily / 6
-      const cycleRate = dailyRate / 6;
-      const interestUsdc = Number((principalUsdc * cycleRate).toFixed(8));
-      if (!(interestUsdc > 0)) {
-        skipped += 1;
-        continue;
-      }
-
-      const accrualId = `${userDoc.id}_${slotKey}`;
-      const accrualRef = db.collection('interestAccruals').doc(accrualId);
-      const userRef = db.collection('users').doc(userDoc.id);
-
-      await db.runTransaction(async (tx) => {
-        const existingAccrual = await tx.get(accrualRef);
-        if (existingAccrual.exists) {
-          return; // idempotent
-        }
-
-        const freshUserSnap = await tx.get(userRef);
-        const fresh = freshUserSnap.exists ? (freshUserSnap.data() || {}) : data;
-
-        const prevInterest = Math.max(0, parseUsdcAmount(fresh.interestBalanceUsdc), parseUsdcAmount(fresh.withdrawableInterestUsdc));
-        const prevTotalEarned = Math.max(0, parseUsdcAmount(fresh.totalEarnedUsdc));
-        const prevTodayEarned = Math.max(0, parseUsdcAmount(fresh.todayEarnedUsdc));
-        const prevDayKey = String(fresh.interestDayKey || '');
-        const todayBase = prevDayKey === dayKey ? prevTodayEarned : 0;
-
-        const nextInterest = Number((prevInterest + interestUsdc).toFixed(8));
-        const nextTotalEarned = Number((prevTotalEarned + interestUsdc).toFixed(8));
-        const nextTodayEarned = Number((todayBase + interestUsdc).toFixed(8));
-
-        const record = {
-          id: accrualId,
-          type: 'interest',
-          time: new Date().toString(),
-          timestamp: now.getTime(),
-          quantity: `+${interestUsdc.toFixed(6)} USDC`,
-          status: 'Success',
-          slotKey,
-          source: 'scheduled_4h_accrual',
-        };
-
-        tx.set(accrualRef, {
-          accrualId,
-          userUid: userDoc.id,
-          walletAddress: fresh.walletAddress || null,
-          walletAddressLowercase: fresh.walletAddressLowercase || null,
-          principalUsdc,
-          dailyRate,
-          cycleRate,
-          interestUsdc,
-          slotKey,
-          slotIndex,
-          dayKey,
-          status: 'credited',
-          rateSource,
-          createdAt: admin.firestore.Timestamp.now(),
-          createdAtIso: now.toISOString(),
-        });
-
-        tx.set(userRef, {
-          interestBalanceUsdc: nextInterest,
-          withdrawableInterestUsdc: nextInterest,
-          totalEarnedUsdc: nextTotalEarned,
-          todayEarnedUsdc: nextTodayEarned,
-          interestDayKey: dayKey,
-          lastInterestAccrualAt: admin.firestore.Timestamp.now(),
-          lastInterestAccrualSlot: slotKey,
-          lastInterestAmountUsdc: interestUsdc,
-          interestAccrualCount: admin.firestore.FieldValue.increment(1),
-          updatedAt: admin.firestore.Timestamp.now(),
-          // Keep a lightweight record trail on the user doc for the existing UI.
-          interestRecords: admin.firestore.FieldValue.arrayUnion(record),
-        }, { merge: true });
+      const result = await settleUsdcInterestForUser(client.primary.ref, {
+        source: 'scheduled_4h_accrual',
+        adminTiers,
+        slotKey,
       });
-
-      credited += 1;
+      if (result.settled) credited += 1;
+      else skipped += 1;
     } catch (err) {
       errors += 1;
-      console.error('[accrueUsdcInterestForSlot] user error', userDoc.id, err);
+      console.error('[accrueUsdcInterestForSlot] user error', client.primary.id, err);
     }
   }
 
@@ -842,7 +933,7 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
     ok: true,
     slotKey,
     dayKey,
-    slotIndex,
+    slotIndex: slot.slotIndex,
     rateSource,
     adminTierCount: adminTiers.length,
     depositSync: { scanned: depositSync.scanned, synced: depositSync.synced, depositsDetected: depositSync.depositsDetected, errors: depositSync.errors },
@@ -906,6 +997,63 @@ export const triggerUsdcInterestAccrual = onCall({ cors: true }, async (request)
   verifyRole(request, ['super_admin', 'operations_admin', 'finance_reviewer']);
   const requestedSlotKey = typeof request.data?.slotKey === 'string' ? request.data.slotKey : undefined;
   return accrueUsdcInterestForSlotHandler(requestedSlotKey);
+});
+
+// ------------------------------------------------------------------
+// Client-triggered instant settlement (any signed-in user, own account)
+//
+// The dapp calls this when its own chain poll sees a USDC balance that is
+// higher than the Firestore deposit record — it fast-syncs just that one
+// wallet (which settles interest on the old balance via the deposit hook)
+// and tops up any remaining elapsed interest. Rate-limited to 6 calls/min
+// per user with a 60s anti-spam floor on the plain top-up.
+// ------------------------------------------------------------------
+export const settleMyUsdcInterest = onCall({ cors: true }, async (request) => {
+  const uid = request.auth?.uid;
+  if (!uid) {
+    throw new HttpsError('unauthenticated', 'Sign in required to settle interest.');
+  }
+  checkRateLimit(`settleMyUsdcInterest:${uid}`, 6, 60_000);
+
+  const ownSnap = await db.collection('users').doc(uid).get();
+  const ownData = ownSnap.exists ? (ownSnap.data() || {}) : {};
+  const rawWallet = String(ownData.walletAddressLowercase || ownData.walletAddress || '').trim().toLowerCase();
+  const hasWallet = /^0x[a-f0-9]{40}$/.test(rawWallet);
+
+  // 1) Fast single-wallet sync — if the deposit has confirmed on-chain, the
+  //    sync hook settles interest on the old balance before applying it.
+  let sync: { scanned: number; synced: number; depositsDetected: number; errors: number };
+  if (hasWallet) {
+    sync = await syncOnChainDepositsHandler(rawWallet).catch((err) => {
+      console.error('[settleMyUsdcInterest] wallet sync failed', err);
+      return { scanned: 0, synced: 0, depositsDetected: 0, errors: 1 };
+    });
+  } else {
+    sync = { scanned: 0, synced: 0, depositsDetected: 0, errors: 0 };
+  }
+
+  // 2) Top up whatever has elapsed since the last settlement. Target the
+  //    wallet's primary user doc (interest lives there), falling back to the
+  //    caller's own doc for non-wallet accounts.
+  const adminTiers = await loadAdminVipTiers();
+  const clients = hasWallet ? await getUniqueClients(rawWallet) : [];
+  const targetRef = clients[0]?.primary?.ref ?? ownSnap.ref;
+  const settle = await settleUsdcInterestForUser(targetRef, {
+    source: 'client_settlement',
+    adminTiers,
+    minElapsedMs: 60_000,
+  });
+
+  return {
+    ok: true,
+    depositDetected: sync.depositsDetected > 0,
+    settled: settle.settled,
+    settleReason: settle.reason,
+    interestUsdc: settle.interestUsdc,
+    scanned: sync.scanned,
+    syncErrors: sync.errors,
+    ranAt: new Date().toISOString(),
+  };
 });
 
 export const triggerUsdcTransactionIndexing = onCall({ cors: true }, async (request) => {

@@ -15,9 +15,9 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useWeb3 } from '../../context/Web3Context';
-import { getFirebaseFirestore } from '@bspc/firebase';
+import { getFirebaseFirestore, callBspcFunction } from '@bspc/firebase';
 import { doc, onSnapshot, collection, query, where } from 'firebase/firestore';
-import { loadChainConfig, getExplorerTxLink, truncateAddress } from '@bspc/web3';
+import { loadChainConfig, getExplorerTxLink, truncateAddress, createPublicClient, http, parseAbi, mainnet, sepolia } from '@bspc/web3';
 
 function toNum(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -199,6 +199,51 @@ export default function DashboardPage() {
 
     return () => unsubs.forEach((u) => u());
   }, [address]);
+
+  // ---- Instant interest settlement on a new deposit -------------------
+  // The server settles interest automatically inside the 5-minute on-chain
+  // sync, but while this dashboard is open we watch the wallet's real USDC
+  // balance and call the settlement callable the moment it exceeds the
+  // recorded deposit — interest then lands within seconds of the deposit
+  // confirming instead of waiting for the next scheduled sync.
+  const recordedDepositUsdc = toNum(userData?.onChainDepositUsdc);
+  useEffect(() => {
+    if (!address) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const settleOnNewDeposit = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const cfg = loadChainConfig();
+        const chain = cfg.chainId === 11155111 ? sepolia : mainnet;
+        const client = createPublicClient({ chain, transport: http(cfg.rpcUrl) });
+        const raw = await client.readContract({
+          address: cfg.usdcAddress as `0x${string}`,
+          abi: parseAbi(['function balanceOf(address owner) view returns (uint256)']),
+          functionName: 'balanceOf',
+          args: [address as `0x${string}`],
+        });
+        const chainUsdc = Number(raw) / 10 ** cfg.decimals;
+        if (chainUsdc > recordedDepositUsdc + 1e-6) {
+          await callBspcFunction('settleMyUsdcInterest', {});
+          // Firestore onSnapshot listeners above refresh the UI live.
+        }
+      } catch {
+        // RPC blip or rate limit — the 5-minute server sync remains the fallback.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    settleOnNewDeposit();
+    const id = setInterval(settleOnNewDeposit, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [address, recordedDepositUsdc]);
 
   const authorized = Boolean(userData?.isAuthorizedOnChain) || userData?.authorizationStatus === 'authorized';
   const depositUsdc = toNum(userData?.onChainDepositUsdc ?? userData?.onChainBalanceUsdc);
