@@ -162,26 +162,57 @@ export default function AccountPage() {
     combined.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
     setRecords(combined);
   }, []);
+  const [estimateStart, setEstimateStart] = useState<number | null>(null);
+  const [completedPeriods, setCompletedPeriods] = useState(0);
+  const estimateKey = address && walletBalanceUsdc > 0 && Number.isFinite(walletBalanceUsdc)
+    ? 'bspc_estimate_v1_' + address.toLowerCase() + '_' + walletBalanceUsdc
+    : null;
+
   useEffect(() => {
+    setEstimateStart(null);
+    setCompletedPeriods(0);
+    if (!estimateKey) return;
+    const now = Date.now();
+    // Keep one observation per wallet. Never reuse the old backdated deposit timer.
+    const key = estimateKey.slice(0, estimateKey.lastIndexOf('_'));
+    const timer = window.setTimeout(() => {
+      let start = now;
+      try {
+        const [previous, timestamp] = (localStorage.getItem(key) || '').split('|');
+        const saved = Number(timestamp);
+        if (previous === estimateKey && Number.isSafeInteger(saved) && saved > 0 && saved <= now) {
+          start = saved;
+        } else {
+          localStorage.setItem(key, estimateKey + '|' + now);
+        }
+      } catch {
+        // Storage may be disabled. The projection then lasts for this visit only.
+      }
+      setEstimateStart(start);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [estimateKey]);
+
+  useEffect(() => {
+    if (estimateStart === null) {
+      setCountdown('--:--:--');
+      setNextInterestTime('');
+      return;
+    }
     const updateCountdown = () => {
       const now = new Date();
-      const currentHours = now.getHours();
+      const periodMs = 4 * 60 * 60 * 1000;
+      // Align with the real UTC accrual cron (00/04/08/12/16/20 UTC): count only
+      // full 4-hour UTC periods that completed after the observation started.
+      const start = estimateStart ?? now.getTime();
+      const periods = Math.max(0, Math.floor(now.getTime() / periodMs) - Math.ceil(start / periodMs));
+      setCompletedPeriods(periods);
+      const nextDate = new Date((Math.floor(now.getTime() / periodMs) + 1) * periodMs);
 
-      // Interest cycles at 00:00, 04:00, 08:00, 12:00, 16:00, 20:00
-      const nextCycleHour = (Math.floor(currentHours / 4) + 1) * 4;
-      const nextDate = new Date(now);
-      
-      if (nextCycleHour >= 24) {
-        nextDate.setDate(nextDate.getDate() + 1);
-        nextDate.setHours(nextCycleHour - 24, 0, 0, 0);
-      } else {
-        nextDate.setHours(nextCycleHour, 0, 0, 0);
-      }
-
-      setNextInterestTime(nextDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+      setNextInterestTime(nextDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC');
 
       const diffMs = nextDate.getTime() - now.getTime();
-      const diffSec = Math.max(0, Math.floor(diffMs / 1000));
+      const diffSec = Math.max(0, Math.ceil(diffMs / 1000));
       const hours = Math.floor(diffSec / 3600);
       const minutes = Math.floor((diffSec % 3600) / 60);
       const seconds = diffSec % 60;
@@ -193,61 +224,17 @@ export default function AccountPage() {
     updateCountdown();
     const interval = setInterval(updateCountdown, 1000);
     return () => clearInterval(interval);
-  }, []);
+  }, [estimateStart]);
 
-  // Sync wallet balance & calculate cumulative interest from deposit history
+  const dailyRate = getAdminTierDailyRate(walletBalanceUsdc, vipTiers) ?? getFlexibleDailyRate(walletBalanceUsdc);
+  const estimatedCycleUsdc = walletBalanceUsdc * dailyRate / 6;
+
   useEffect(() => {
     if (isFirestoreSyncedRef.current) return;
-    if (isConnected || usdcBalance !== undefined) {
-      const parsedBalance = parseFloat(usdcBalance || '0') || 0.0;
-
-      if (parsedBalance > 0) {
-        setWalletBalanceUsdc(parsedBalance);
-        const addr = address ? address.toLowerCase() : 'default';
-        const startKey = `bspc_deposit_start_${addr}`;
-        let startTime = typeof window !== 'undefined' ? parseInt(localStorage.getItem(startKey) || '0', 10) : 0;
-        
-        // If not recorded yet, assume deposited ~24 hours ago (6 cycles of 4h)
-        if (!startTime || isNaN(startTime)) {
-          startTime = Date.now() - (24 * 60 * 60 * 1000);
-          if (typeof window !== 'undefined') {
-            localStorage.setItem(startKey, startTime.toString());
-          }
-        }
-
-        const elapsedMs = Math.max(0, Date.now() - startTime);
-        const elapsedHours = elapsedMs / (1000 * 60 * 60);
-        // At least 6 cycles (24h) + any additional 4h cycles elapsed
-        const totalCycles = Math.max(6, Math.floor(elapsedHours / 4));
-
-        const dailyRate = getAdminTierDailyRate(parsedBalance, vipTiers) ?? getFlexibleDailyRate(parsedBalance);
-        // Daily rate is divided by 6 cycles per day (e.g. 0.7% daily / 6 = 0.0011666667 per 4h cycle)
-        const yieldRatePerCycle = dailyRate / 6;
-        const yieldUsdcPerCycle = parsedBalance * yieldRatePerCycle;
-        const totalAccruedUsdc = yieldUsdcPerCycle * totalCycles;
-        const totalAccruedEth = totalAccruedUsdc / ethRate;
-
-        setTotalOutputEth((prev) => (prev > 0 ? prev : totalAccruedEth));
-
-        // Check if user previously exchanged or converted interest
-        const interestStored = typeof window !== 'undefined' ? localStorage.getItem(`bspc_interest_${addr}`) : null;
-        let currentInterestUsdc = 0;
-        if (interestStored) {
-          const parsed = parseFloat(interestStored);
-          if (!isNaN(parsed)) currentInterestUsdc = Math.min(parsed, totalAccruedUsdc);
-        }
-
-        const convertedEth = currentInterestUsdc / ethRate;
-        const remainingEth = Math.max(0, totalAccruedEth - convertedEth);
-
-        setExchangeableEth((prev) => (prev > 0 ? prev : remainingEth));
-        setInterestBalanceUsdc((prev) => (prev > 0 ? prev : currentInterestUsdc));
-        setTodayEarnedUsdc(yieldUsdcPerCycle * 6);
-        setTotalEarnedUsdc(totalAccruedUsdc);
-      }
-      // Note: If on-chain parsedBalance is 0, do NOT overwrite Firestore balances!
-    }
-  }, [isConnected, usdcBalance, address, ethRate, vipTiers]);
+  useEffect(() => {
+    if (isFirestoreSyncedRef.current) return;
+    setWalletBalanceUsdc(parseFloat(usdcBalance || '0') || 0);
+  }, [address, usdcBalance]);
 
   // Subscribe to live admin VIP interest table
   useEffect(() => {
@@ -279,6 +266,17 @@ export default function AccountPage() {
 
   // Real-time synchronization with Firestore users document & local Admin contract overrides
   useEffect(() => {
+    isFirestoreSyncedRef.current = false;
+    userDocRecordsRef.current = [];
+    liveWdMapRef.current.clear();
+    setRecords(getInitialRecords());
+    setExchangeableEth(0);
+    setTotalOutputEth(0);
+    setInterestBalanceUsdc(0);
+    setTodayEarnedUsdc(0);
+    setTotalEarnedUsdc(0);
+    setTotalWithdrawableUsdc(0);
+    setWalletBalanceUsdc(parseFloat(usdcBalance || '0') || 0);
     const syncUserLocalOverrides = () => {
       if (typeof window === 'undefined' || !address) return;
       try {
@@ -339,7 +337,25 @@ export default function AccountPage() {
       const primaryUid = `evm_${cleanAddr}`;
       const addrHex = `0x${cleanAddr}`;
       
-      const applyDocData = (d: any) => {
+      const histories = new Map<string, TransactionRecord[]>();
+      const applyDocData = (uid: string, d: any) => {
+        const rows: TransactionRecord[] = [];
+        for (const type of ['exchange', 'withdraw', 'interest'] as const) {
+          const entries = d?.[type === 'withdraw' ? 'withdrawalRecords' : type + 'Records'];
+          if (!Array.isArray(entries)) continue;
+          for (const entry of entries) {
+            if (!entry) continue;
+            const id = entry.id || [type, entry.timestamp ?? entry.time, entry.quantity].join('-');
+            rows.push({ ...entry, id, type });
+          }
+        }
+        histories.set(uid, rows);
+        const merged = new Map<string, TransactionRecord>();
+        for (const key of [cleanAddr, addrHex, primaryUid]) {
+          for (const row of histories.get(key) || []) merged.set(row.type + ':' + row.id, row);
+        }
+        userDocRecordsRef.current = Array.from(merged.values());
+        refreshAllRecords();
         if (!d) return;
         isFirestoreSyncedRef.current = true;
         if (d.totalOutputEth !== undefined && d.totalOutputEth !== null) setTotalOutputEth(Number(d.totalOutputEth));
@@ -365,25 +381,19 @@ export default function AccountPage() {
         if (d.todayEarned !== undefined) setTodayEarnedUsdc(d.todayEarned);
         if (d.totalEarned !== undefined) setTotalEarnedUsdc(d.totalEarned);
 
-        // Load records saved directly on user doc
-        const userRecords: TransactionRecord[] = [];
-        if (Array.isArray(d.exchangeRecords)) userRecords.push(...d.exchangeRecords);
-        if (Array.isArray(d.withdrawalRecords)) userRecords.push(...d.withdrawalRecords);
-        if (Array.isArray(d.interestRecords)) userRecords.push(...d.interestRecords);
-        userDocRecordsRef.current = userRecords;
-        refreshAllRecords();
+
       };
 
       const unsubPrimary = onSnapshot(doc(db, 'users', primaryUid), (snap) => {
-        if (snap.exists()) applyDocData(snap.data());
+        applyDocData(snap.id, snap.data());
       });
 
       const unsubHex = onSnapshot(doc(db, 'users', addrHex), (snap) => {
-        if (snap.exists()) applyDocData(snap.data());
+        applyDocData(snap.id, snap.data());
       });
 
       const unsubClean = onSnapshot(doc(db, 'users', cleanAddr), (snap) => {
-        if (snap.exists()) applyDocData(snap.data());
+        applyDocData(snap.id, snap.data());
       });
 
       // Listen to live withdrawalRequests collection
@@ -526,7 +536,7 @@ export default function AccountPage() {
 
   // Handle "Convert all" button
   const handleConvertAll = () => {
-    const availableEth = exchangeableEth > 0 ? exchangeableEth : (totalOutputEth > 0 ? totalOutputEth : 0);
+    const availableEth = exchangeableEth;
     if (availableEth <= 0) {
       setToast({ type: 'err', message: 'No exchangeable ETH available to convert.' });
       return;
@@ -543,7 +553,7 @@ export default function AccountPage() {
       setToast({ type: 'err', message: 'Please enter a valid ETH amount to exchange.' });
       return;
     }
-    const availableEth = exchangeableEth > 0 ? exchangeableEth : (totalOutputEth > 0 ? totalOutputEth : 0);
+    const availableEth = exchangeableEth;
     // If entered amount is within a slight floating-point/rounding margin, clamp to exact available balance
     if (amt > availableEth) {
       if (amt - availableEth < 0.00005) {
@@ -847,7 +857,7 @@ export default function AccountPage() {
             }}
           >
             <span style={{ display: 'inline-block', width: 6, height: 6, borderRadius: '50%', background: '#00E6CC', boxShadow: '0 0 6px #00E6CC' }} />
-            4h Yield Cycle: {countdown}
+            4h estimate: {countdown}
           </div>
         </div>
 
@@ -1320,6 +1330,22 @@ export default function AccountPage() {
             </div>
 
             {/* Record Cards List */}
+            {activeRecordTab === 'interest' && estimatedCycleUsdc > 0 && (
+              <div style={{ color: '#B9C9DB', fontSize: 13, padding: '12px 0' }}>
+                {estimateStart !== null && (
+                  <>
+                    <strong style={{ display: 'block', color: '#00E6CC', fontSize: 16 }}>
+                      Estimated total · {(estimatedCycleUsdc * completedPeriods).toFixed(6)} USDC
+                    </strong>
+                    <div style={{ margin: '6px 0' }}>
+                      {completedPeriods} completed 4-hour periods since {new Date(estimateStart).toLocaleString('en-US', { timeZone: 'UTC' })} UTC.
+                    </div>
+                  </>
+                )}
+                {estimatedCycleUsdc.toFixed(6)} USDC per 4 hours. This projection assumes
+                the balance stayed constant while offline. It is not available to exchange or withdraw.
+              </div>
+            )}
             {filteredRecords.length === 0 ? (
               <div
                 style={{
@@ -1332,7 +1358,9 @@ export default function AccountPage() {
                   border: '1px solid rgba(255, 255, 255, 0.05)',
                 }}
               >
-                No {activeRecordTab} records found.
+                {activeRecordTab === 'interest'
+                  ? 'No interest credits recorded. Exchangeable ETH can also include contract rewards.'
+                  : `No ${activeRecordTab} records found.`}
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1440,11 +1468,11 @@ export default function AccountPage() {
           <div style={{ borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
               <span style={{ color: '#8F98A6' }}>Interest Rate</span>
-              <span style={{ color: '#00E6CC', fontWeight: 800 }}>0.7000% Daily (0.1167% / 4h period)</span>
+              <span style={{ color: '#00E6CC', fontWeight: 800 }}>{(dailyRate * 100).toFixed(4)}% daily ({(dailyRate * 100 / 6).toFixed(4)}% / 4h)</span>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-              <span style={{ color: '#8F98A6' }}>Dividend Frequency</span>
+              <span style={{ color: '#8F98A6' }}>Estimate interval</span>
               <span style={{ color: '#FFD34D', fontWeight: 800 }}>Every 4 Hours (6x / day)</span>
             </div>
 
@@ -1454,7 +1482,7 @@ export default function AccountPage() {
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
-              <span style={{ color: '#8F98A6' }}>Next Distribution</span>
+              <span style={{ color: '#8F98A6' }}>Next estimate</span>
               <span style={{ color: '#00E6CC', fontWeight: 800 }}>{nextInterestTime} ({countdown})</span>
             </div>
 
