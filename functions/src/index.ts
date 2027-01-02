@@ -23,6 +23,7 @@ import {
   getChainSettings,
   createChainPublicClient,
   getUniqueClients,
+  type UniqueClient,
   readWalletSnapshot,
   formatUnitsSimple,
   loadAdminVipTiers,
@@ -616,6 +617,7 @@ export async function syncOnChainDepositsHandler(walletLowercase?: string) {
           source: 'deposit_settlement',
           adminTiers: settleTiers,
         });
+        await mirrorInterestStateAcrossClientDocs(client);
         interestSettledOnDeposit += 1;
         console.log('[syncOnChainDeposits] deposit interest settled', {
           wallet: client.walletAddress,
@@ -755,6 +757,28 @@ interface SettleResult {
   settled: boolean;
   interestUsdc: number;
   reason: string;
+}
+
+async function mirrorInterestStateAcrossClientDocs(client: UniqueClient): Promise<void> {
+  const primarySnap = await client.primary.ref.get();
+  if (!primarySnap.exists) return;
+  const data = primarySnap.data() || {};
+  const fields = {
+    interestBalanceUsdc: data.interestBalanceUsdc ?? 0,
+    withdrawableInterestUsdc: data.withdrawableInterestUsdc ?? 0,
+    totalEarnedUsdc: data.totalEarnedUsdc ?? 0,
+    todayEarnedUsdc: data.todayEarnedUsdc ?? 0,
+    interestDayKey: data.interestDayKey ?? null,
+    lastInterestAccrualAt: data.lastInterestAccrualAt ?? null,
+    lastInterestAccrualSlot: data.lastInterestAccrualSlot ?? null,
+    lastInterestAmountUsdc: data.lastInterestAmountUsdc ?? 0,
+    interestAccrualCount: data.interestAccrualCount ?? 0,
+    interestRecords: Array.isArray(data.interestRecords) ? data.interestRecords : [],
+    updatedAt: admin.firestore.Timestamp.now(),
+  };
+  for (const userDoc of client.docs) {
+    if (userDoc.id !== client.primary.id) await userDoc.ref.set(fields, { merge: true });
+  }
 }
 
 async function settleUsdcInterestForUser(
@@ -921,6 +945,7 @@ export async function accrueUsdcInterestForSlotHandler(requestedSlotKey?: string
         adminTiers,
         slotKey,
       });
+      await mirrorInterestStateAcrossClientDocs(client);
       if (result.settled) credited += 1;
       else skipped += 1;
     } catch (err) {
